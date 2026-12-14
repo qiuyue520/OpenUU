@@ -67,7 +67,6 @@ pub type OpenUUAudioCallback = extern "C" fn(
 );
 
 type AudioCbSlot = Arc<Mutex<Option<(OpenUUAudioCallback, SendPtr)>>>;
-type ControlCbSlot = Arc<Mutex<Option<(OpenUUControlCallback, SendPtr)>>>;
 
 #[derive(Clone, Copy)]
 struct SendPtr(usize);
@@ -108,11 +107,68 @@ impl RelayBindKey {
     }
 }
 
+const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(180);
+
 struct SharedIrohEntry {
     endpoint: iroh::Endpoint,
     stun: StunProbeOutcome,
+    probe_started: Instant,
+    // A fixed-port forwarding candidate is not an observed NAT mapping.
+    forwarding_hint: Option<SocketAddr>,
     relay_key: RelayBindKey,
     preferred_port: u16,
+}
+
+impl SharedIrohEntry {
+    fn can_reuse_idle(&self, shared: &SharedIrohState) -> bool {
+        if shared.network_changed_since(self.probe_started) || self.forwarding_hint.is_some() {
+            return false;
+        }
+        // Retry a failed prewarm on demand, unless QAD or portmapping has
+        // since provided a usable IPv4 candidate.
+        !self.stun.external_addrs.is_empty()
+            || self.probe_started.elapsed() < STUN_REFRESH_INTERVAL
+            || self.endpoint.addr().ip_addrs().any(|a| {
+                a.is_ipv4()
+                    && !is_lan_or_private_ip(a.ip())
+                    && !crate::wan::is_unusable_direct_ip(a.ip())
+            })
+    }
+
+    fn measured_stun(&self, shared: &SharedIrohState) -> StunProbeOutcome {
+        if shared.network_changed_since(self.probe_started) {
+            StunProbeOutcome::default()
+        } else {
+            self.stun.clone()
+        }
+    }
+
+    // Only an actual rebind can measure the endpoint's port with our STUN
+    // pre-probe. A separate socket tells us the current public IP only.
+    fn update_public_ip(
+        &mut self,
+        ip: std::net::Ipv4Addr,
+    ) -> Option<(Vec<SocketAddr>, Option<SocketAddr>)> {
+        let ip = std::net::IpAddr::V4(ip);
+        if self.stun.external_addrs.iter().any(|a| a.ip() == ip)
+            || self.forwarding_hint.is_some_and(|a| a.ip() == ip)
+        {
+            return None;
+        }
+        let fixed = self.preferred_port != 0
+            && self
+                .endpoint
+                .bound_sockets()
+                .iter()
+                .any(|sa| sa.is_ipv4() && sa.port() == self.preferred_port);
+        if !fixed && self.stun.external_addrs.is_empty() && self.forwarding_hint.is_none() {
+            return None;
+        }
+        let mut stale = std::mem::take(&mut self.stun).external_addrs;
+        stale.extend(self.forwarding_hint.take());
+        self.forwarding_hint = fixed.then(|| SocketAddr::new(ip, self.preferred_port));
+        Some((stale, self.forwarding_hint))
+    }
 }
 
 /// Process-wide shared `iroh::Endpoint` coordinator keyed by `identity.config_path`.
@@ -128,7 +184,7 @@ struct SharedIrohState {
     host_leases: AtomicUsize,
     client_leases: AtomicUsize,
     runtime_refs: AtomicUsize,
-    last_network_change_ms: AtomicU64,
+    network_change: watch::Sender<Option<Instant>>,
 }
 
 impl SharedIrohState {
@@ -139,8 +195,12 @@ impl SharedIrohState {
             host_leases: AtomicUsize::new(0),
             client_leases: AtomicUsize::new(0),
             runtime_refs: AtomicUsize::new(0),
-            last_network_change_ms: AtomicU64::new(0),
+            network_change: watch::channel(None).0,
         }
+    }
+
+    fn network_changed_since(&self, start: Instant) -> bool {
+        self.network_change.borrow().is_some_and(|t| t >= start)
     }
 
     fn is_in_use(&self) -> bool {
@@ -166,7 +226,32 @@ impl SharedIrohState {
         self.entry
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|e| e.stun.clone()))
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|e| !e.endpoint.is_closed())
+                    .map(|e| e.measured_stun(self))
+            })
+    }
+
+    async fn refresh_external_ip(&self, ep: &iroh::Endpoint, ip: std::net::Ipv4Addr) {
+        let _guard = self.init_lock.lock().await;
+        if ep.is_closed() {
+            return;
+        }
+        let update = self
+            .entry
+            .lock()
+            .ok()
+            .and_then(|mut entry| entry.as_mut()?.update_public_ip(ip));
+        if let Some((stale, hint)) = update {
+            // Only edit our injected candidates. Iroh manages QAD and UPnP.
+            if let Some(hint) = hint {
+                ep.add_external_addr(hint).await;
+            }
+            for old in stale {
+                ep.remove_external_addr(&old).await;
+            }
+        }
     }
 }
 
@@ -251,6 +336,23 @@ fn shared_identity_and_discovery(
     Some((id_arc, disc_arc, iroh_arc))
 }
 
+// A force-stopped controller can reopen before its previous relay route
+// times out. Reserve part of the normal dial budget for one fresh binding.
+fn recent_relay_peer(peer: &TrustedPeer, endpoint_id: &str, now_ms: u64) -> bool {
+    !endpoint_id.is_empty()
+        && peer.endpoint_id == endpoint_id
+        && !peer.last_relay_url.is_empty()
+        && now_ms.checked_sub(peer.last_connected_ms).is_some_and(|age| age < 300_000)
+}
+
+/// Serialize replacement and passive disconnect notifications per runtime.
+/// Callback code can send via the slot without acquiring the lifecycle lock.
+#[derive(Default)]
+struct SessionSlot {
+    current: Mutex<Option<Arc<PeerSession>>>,
+    lifecycle: Mutex<()>,
+}
+
 pub struct OpenUURuntime {
     tokio_rt: &'static Runtime,
     identity: Arc<Mutex<DeviceIdentity>>,
@@ -259,15 +361,13 @@ pub struct OpenUURuntime {
     shared_iroh: Arc<SharedIrohState>,
     host_iroh_lease: Mutex<Option<SharedIrohHostLease>>,
     host_stop_tx: Mutex<Option<watch::Sender<bool>>>,
-    active_session: Arc<Mutex<Option<Arc<PeerSession>>>>,
+    active_session: Arc<SessionSlot>,
     connect_attempt_seq: Arc<AtomicU64>,
     pending_connect_abort: Mutex<Option<tokio::task::AbortHandle>>,
     diag_attempt_seq: Arc<AtomicU64>,
     pending_diag_abort: Mutex<Option<tokio::task::AbortHandle>>,
     host_diag_state: Arc<std::sync::RwLock<HostDiagSnapshot>>,
     audio_cb: AudioCbSlot,
-    host_control_cb: ControlCbSlot,
-    last_congestion_emit_ms: AtomicU64,
     host_ticket: Arc<Mutex<String>>,
     coord_status: Arc<Mutex<String>>,
     host_running: Arc<AtomicBool>,
@@ -292,8 +392,11 @@ async fn acquire_shared_iroh_for_host(
                 let port_matches = preferred_port == 0 || existing.preferred_port == preferred_port;
                 let client_in_use = shared.client_leases.load(Ordering::SeqCst) > 0;
                 let other_host_in_use = shared.host_leases.load(Ordering::SeqCst) > 1;
-                if (key_matches && port_matches) || client_in_use || other_host_in_use {
-                    return Ok((existing.endpoint.clone(), existing.stun.clone()));
+                if client_in_use
+                    || other_host_in_use
+                    || (key_matches && port_matches && existing.can_reuse_idle(shared))
+                {
+                    return Ok((existing.endpoint.clone(), existing.measured_stun(shared)));
                 }
                 if let Some(taken) = entry_guard.take() {
                     old_to_close = Some(taken.endpoint);
@@ -307,11 +410,14 @@ async fn acquire_shared_iroh_for_host(
         old_ep.close().await;
     }
 
+    let probe_started = Instant::now();
     let (ep, stun) = bind_iroh_endpoint_with_port(&cur_id, false, true, preferred_port).await?;
     if let Ok(mut entry_guard) = shared.entry.lock() {
         *entry_guard = Some(SharedIrohEntry {
             endpoint: ep.clone(),
             stun: stun.clone(),
+            probe_started,
+            forwarding_hint: None,
             relay_key: want_key,
             preferred_port,
         });
@@ -330,7 +436,9 @@ async fn acquire_shared_iroh_for_client(
     // idle-closer can close the endpoint after we borrow it.
     if let Ok(entry_guard) = shared.entry.lock() {
         if let Some(existing) = entry_guard.as_ref() {
-            if !existing.endpoint.is_closed() && (existing.relay_key == want_key || shared.is_in_use())
+            if !existing.endpoint.is_closed()
+                && (shared.is_in_use()
+                    || (existing.relay_key == want_key && existing.can_reuse_idle(shared)))
             {
                 let lease = SharedIrohClientLease::new(Arc::clone(shared));
                 return Ok((existing.endpoint.clone(), lease));
@@ -346,7 +454,9 @@ async fn acquire_shared_iroh_for_client(
     if let Ok(mut entry_guard) = shared.entry.lock() {
         if let Some(existing) = entry_guard.as_ref() {
             if !existing.endpoint.is_closed() {
-                if existing.relay_key == want_key || shared.is_in_use() {
+                if shared.is_in_use()
+                    || (existing.relay_key == want_key && existing.can_reuse_idle(shared))
+                {
                     let lease = SharedIrohClientLease::new(Arc::clone(shared));
                     return Ok((existing.endpoint.clone(), lease));
                 }
@@ -362,12 +472,15 @@ async fn acquire_shared_iroh_for_client(
         old_ep.close().await;
     }
 
+    let probe_started = Instant::now();
     let (ep, stun) = bind_iroh_endpoint_with_port(&cur_id, false, false, 0).await?;
     let lease = SharedIrohClientLease::new(Arc::clone(shared));
     if let Ok(mut entry_guard) = shared.entry.lock() {
         *entry_guard = Some(SharedIrohEntry {
             endpoint: ep.clone(),
             stun,
+            probe_started,
+            forwarding_hint: None,
             relay_key: want_key,
             preferred_port: 0,
         });
@@ -394,11 +507,14 @@ async fn prewarm_shared_iroh_endpoint(
     }
     let cur_id = identity_arc.lock().unwrap().clone();
     let want_key = RelayBindKey::from_wan(&cur_id.wan_config);
+    let probe_started = Instant::now();
     let (ep, stun) = bind_iroh_endpoint_with_port(&cur_id, false, false, 0).await?;
     if let Ok(mut entry_guard) = shared.entry.lock() {
         *entry_guard = Some(SharedIrohEntry {
             endpoint: ep.clone(),
             stun,
+            probe_started,
+            forwarding_hint: None,
             relay_key: want_key,
             preferred_port: 0,
         });
@@ -420,8 +536,16 @@ async fn close_shared_iroh_if_idle(shared: &Arc<SharedIrohState>) {
 }
 
 async fn refresh_or_reset_shared_iroh_after_error(shared: &Arc<SharedIrohState>) {
+    refresh_or_reset_shared_iroh(shared, None).await;
+}
+
+async fn refresh_or_reset_shared_iroh(shared: &Arc<SharedIrohState>, changed: Option<Instant>) {
     let _guard = shared.init_lock.lock().await;
     let action = shared.entry.lock().ok().and_then(|mut entry_guard| {
+        // A concurrent dial may already have rebound on the new network.
+        if changed.is_some_and(|t| entry_guard.as_ref().is_some_and(|e| e.probe_started > t)) {
+            return None;
+        }
         if shared.is_in_use() {
             entry_guard
                 .as_ref()
@@ -731,6 +855,7 @@ enum ControlEventJson {
         total_bytes: u64,
         transfer_state: u32,
     },
+    RelayBudget(crate::transport::RelayBudget),
     LinkQuality {
         link_mode: String,
         rtt_ms: u32,
@@ -1006,13 +1131,21 @@ fn emit_control_json(cb: Option<OpenUUControlCallback>, ctx: SendPtr, evt: &Cont
     }
 }
 
+// Closing a QUIC connection does not clear its already buffered callbacks.
+// A weak identity check lets old readers exit without extending session life.
+fn is_current_session<T>(slot: &Mutex<Option<Arc<T>>>, expected: &std::sync::Weak<T>) -> bool {
+    slot.lock().ok().is_some_and(|g| {
+        g.as_ref().is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), expected.as_ptr()))
+    })
+}
+
 /// Installs `session` into `active_session` BEFORE emitting `connected_msg`, ensuring any immediate
 /// `openuu_send_app_list_json` / `openuu_request_app_list` triggered from `on_status` finds the live session,
 /// then spawns control/video/audio forwarders and periodic link-quality observers.
 fn attach_session_callbacks(
     session: Arc<PeerSession>,
     mut channels: IncomingChannels,
-    active_session: Arc<Mutex<Option<Arc<PeerSession>>>>,
+    active_session: Arc<SessionSlot>,
     audio_cb_slot: AudioCbSlot,
     on_control: Option<OpenUUControlCallback>,
     on_video: Option<OpenUUVideoCallback>,
@@ -1022,7 +1155,11 @@ fn attach_session_callbacks(
     disconnect_msg: &'static str,
     iroh_client_lease: Option<SharedIrohClientLease>,
 ) {
-    if let Ok(mut guard) = active_session.lock() {
+    // The host advances its capture generation synchronously in on_status.
+    // Do not let a retiring encoder write into the newly published session.
+    let lifecycle = active_session.lifecycle.lock().unwrap();
+    session.switching_capture.store(true, Ordering::Release);
+    if let Ok(mut guard) = active_session.current.lock() {
         if let Some(prev) = guard.replace(Arc::clone(&session)) {
             prev.close();
         }
@@ -1030,6 +1167,13 @@ fn attach_session_callbacks(
 
     if !connected_msg.is_empty() {
         emit_status(on_status, ctx, connected_msg);
+    }
+
+    session.switching_capture.store(false, Ordering::Release);
+    let identity = Arc::downgrade(&session);
+    let current = move |slot: &SessionSlot| is_current_session(&slot.current, &identity);
+    if !current(&active_session) {
+        return;
     }
 
     // Emit initial link quality immediately
@@ -1047,17 +1191,36 @@ fn attach_session_callbacks(
         },
     );
 
+    let monitor_relay = session.iroh_connection().is_some() && iroh_client_lease.is_none();
+    let mut last_budget = crate::transport::RelayBudget::default();
+    if monitor_relay && initial_link.mode == crate::wan::LinkMode::WanRelay {
+        last_budget = session.relay_budget_for(Some(initial_link.rtt_ms));
+        emit_control_json(on_control, ctx, &ControlEventJson::RelayBudget(last_budget));
+    }
+    drop(lifecycle);
     let session_alive = Arc::new(AtomicBool::new(true));
     let alive_ctrl = Arc::clone(&session_alive);
     let session_for_ctrl = Arc::clone(&session);
     let active_for_ctrl = Arc::clone(&active_session);
+    let current_ctrl = current.clone();
     tokio::spawn(async move {
         let _iroh_client_lease = iroh_client_lease;
-        while let Some(env) = channels.control_rx.recv().await {
-            if let Some(cb) = on_control {
-                let json = envelope_to_json(&env);
-                if let Ok(cstr) = CString::new(json) {
-                    cb(ctx.as_ptr(), cstr.as_ptr());
+        loop {
+            tokio::select! {
+                env = channels.control_rx.recv() => {
+                    let Some(env) = env else { break };
+                    if let Some(cb) = on_control {
+                        let json = envelope_to_json(&env);
+                        if let Ok(cstr) = CString::new(json) {
+                            if !current_ctrl(&active_for_ctrl) { break; }
+                            cb(ctx.as_ptr(), cstr.as_ptr());
+                        }
+                    }
+                }
+                window_id = session_for_ctrl.congestion_hint() => {
+                    if current_ctrl(&active_for_ctrl) {
+                        emit_control_json(on_control, ctx, &ControlEventJson::CongestionHint { window_id });
+                    }
                 }
             }
         }
@@ -1065,7 +1228,8 @@ fn attach_session_callbacks(
         // Only clear `active_session` and emit `disconnect_msg` if THIS session is still the
         // active one. A replaced session (or one already closed via `openuu_disconnect` /
         // `openuu_stop_host`) must not emit a spurious disconnect that tears down a live successor.
-        let was_active = active_for_ctrl
+        let _lifecycle = active_for_ctrl.lifecycle.lock().unwrap();
+        let was_active = active_for_ctrl.current
             .lock()
             .ok()
             .map(|mut guard| {
@@ -1086,8 +1250,13 @@ fn attach_session_callbacks(
         }
     });
 
+    let active_for_video = Arc::clone(&active_session);
+    let current_video = current.clone();
     tokio::spawn(async move {
         while let Some(frame) = channels.video_rx.recv().await {
+            if !current_video(&active_for_video) {
+                break;
+            }
             if let Some(cb) = on_video {
                 cb(
                     ctx.as_ptr(),
@@ -1104,8 +1273,12 @@ fn attach_session_callbacks(
         }
     });
 
+    let active_for_audio = Arc::clone(&active_session);
     tokio::spawn(async move {
         while let Some(frame) = channels.audio_rx.recv().await {
+            if !current(&active_for_audio) {
+                break;
+            }
             let entry = audio_cb_slot.lock().ok().and_then(|g| *g);
             if let Some((cb, audio_ctx)) = entry {
                 cb(
@@ -1128,12 +1301,31 @@ fn attach_session_callbacks(
         let mut last_mode = initial_link.mode;
         let mut last_rtt = initial_link.rtt_ms;
         let mut last_physical_lan = initial_link.physical_lan;
+        let mut last_full_check = Instant::now();
+        let poll_interval = if monitor_relay {
+            Duration::from_millis(crate::transport::RELAY_POLL_MS)
+        } else {
+            Duration::from_secs(2)
+        };
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(poll_interval).await;
             if !session_alive.load(Ordering::Relaxed) {
                 break;
             }
-            let still_active = active_for_link
+            let relay = monitor_relay.then(|| session.relay_rtt_ms()).flatten();
+            let mut budget = if monitor_relay { session.relay_budget_for(relay) } else { last_budget };
+            // A host can pack seconds of video into the relay before the usual
+            // two-second update. Fast-track a path switch or a sharp RTT rise.
+            // Keep small changes and quality increases on the slower cadence.
+            if monitor_relay && last_full_check.elapsed() < Duration::from_secs(2) {
+                let changed = relay.is_some() != (last_mode == crate::wan::LinkMode::WanRelay);
+                let worsening = relay.is_some_and(|ms| last_rtt < 260 && ms >= last_rtt + 60);
+                if !changed && !worsening && budget == last_budget {
+                    continue;
+                }
+            }
+            last_full_check = Instant::now();
+            let still_active = active_for_link.current
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().map(|cur| Arc::ptr_eq(cur, &session)))
@@ -1158,6 +1350,15 @@ fn attach_session_callbacks(
                         physical_lan: cur.physical_lan,
                     },
                 );
+            }
+            // Link mode must arrive before the caps, including after migration.
+            let is_relay = cur.mode == crate::wan::LinkMode::WanRelay;
+            if monitor_relay && is_relay != relay.is_some() {
+                budget = session.relay_budget_for(is_relay.then_some(cur.rtt_ms));
+            }
+            if budget != last_budget {
+                emit_control_json(on_control, ctx, &ControlEventJson::RelayBudget(budget));
+                last_budget = budget;
             }
         }
     });
@@ -1255,15 +1456,13 @@ pub unsafe extern "C" fn openuu_runtime_create(device_name: *const c_char) -> *m
             shared_iroh,
             host_iroh_lease: Mutex::new(None),
             host_stop_tx: Mutex::new(None),
-            active_session: Arc::new(Mutex::new(None)),
+            active_session: Arc::new(SessionSlot::default()),
             connect_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_connect_abort: Mutex::new(None),
             diag_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_diag_abort: Mutex::new(None),
             host_diag_state: Arc::new(std::sync::RwLock::new(HostDiagSnapshot::default())),
             audio_cb: Arc::new(Mutex::new(None)),
-            host_control_cb: Arc::new(Mutex::new(None)),
-            last_congestion_emit_ms: AtomicU64::new(0),
             host_ticket: Arc::new(Mutex::new(String::new())),
             coord_status: Arc::new(Mutex::new("未启动".to_string())),
             host_running: Arc::new(AtomicBool::new(false)),
@@ -1316,15 +1515,13 @@ pub unsafe extern "C" fn openuu_runtime_create_with_dir(
             shared_iroh,
             host_iroh_lease: Mutex::new(None),
             host_stop_tx: Mutex::new(None),
-            active_session: Arc::new(Mutex::new(None)),
+            active_session: Arc::new(SessionSlot::default()),
             connect_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_connect_abort: Mutex::new(None),
             diag_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_diag_abort: Mutex::new(None),
             host_diag_state: Arc::new(std::sync::RwLock::new(HostDiagSnapshot::default())),
             audio_cb: Arc::new(Mutex::new(None)),
-            host_control_cb: Arc::new(Mutex::new(None)),
-            last_congestion_emit_ms: AtomicU64::new(0),
             host_ticket: Arc::new(Mutex::new(String::new())),
             coord_status: Arc::new(Mutex::new("未启动".to_string())),
             host_running: Arc::new(AtomicBool::new(false)),
@@ -1711,9 +1908,6 @@ pub unsafe extern "C" fn openuu_start_host(
     }
 
     let ctx = SendPtr::new(user_ctx);
-    if let Ok(mut cb_guard) = rt.host_control_cb.lock() {
-        *cb_guard = on_control.map(|cb| (cb, ctx));
-    }
     emit_status(
         on_status,
         ctx,
@@ -1854,6 +2048,7 @@ pub unsafe extern "C" fn openuu_start_host(
             if let Ok(mut st) = coord_status_slot.lock() {
                 *st = "正在连接跨网打洞/中继网络...".to_string();
             }
+            let mut network_hb = shared_iroh_wan.network_change.subscribe();
             let (iroh_ep, stun_init) = match acquire_shared_iroh_for_host(
                 &shared_iroh_wan,
                 &identity_arc_wan,
@@ -1874,6 +2069,7 @@ pub unsafe extern "C" fn openuu_start_host(
                 return;
             }
             if let Ok(mut g) = host_diag_wan.write() {
+                g.host_name = init_id.device_name.clone();
                 g.host_nat_type = stun_init.nat_type_code().to_string();
                 g.host_has_ipv6 = crate::wan::detect_local_network_env().has_global_ipv6;
             }
@@ -1892,6 +2088,8 @@ pub unsafe extern "C" fn openuu_start_host(
             let ticket_hb = Arc::clone(&ticket_slot);
             let status_hb = Arc::clone(&coord_status_slot);
             let running_hb = Arc::clone(&host_running);
+            let diag_hb = Arc::clone(&host_diag_wan);
+            let active_hb = Arc::clone(&active_session_wan);
             let mut stop_rx_hb = stop_rx.clone();
             let pin_hb = pin_wan.clone();
             tokio::spawn(async move {
@@ -1902,9 +2100,19 @@ pub unsafe extern "C" fn openuu_start_host(
                 let _ =
                     tokio::time::timeout(Duration::from_millis(250), addr_watcher.updated()).await;
 
-                let bound_v4_port = stun_init.bound_v4_port;
-                let mut tracked_stun_addrs: Vec<SocketAddr> = stun_init.external_addrs;
-                let mut last_stun_refresh = Instant::now();
+                // Desktop platforms also report interface changes through Iroh.
+                // Ignore relay/QAD/UPnP updates and our own external-address edits.
+                let local_v4s = || {
+                    ep_hb.addr().ip_addrs()
+                        .filter_map(|sa| match sa.ip() {
+                            std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let mut previous_v4s = local_v4s();
+                let mut next_probe = Instant::now() + STUN_REFRESH_INTERVAL;
+                let mut network_switched = false;
 
                 let mut last_registered_ticket = String::new();
                 let mut last_registered_coord = String::new();
@@ -1915,22 +2123,41 @@ pub unsafe extern "C" fn openuu_start_host(
                         break;
                     }
 
-                    // Every 3 minutes on fixed-port Hosts, verify whether router's PPPoE public IPv4 rotated
-                    if bound_v4_port != 0 && last_stun_refresh.elapsed() >= Duration::from_secs(180)
-                    {
-                        last_stun_refresh = Instant::now();
-                        if let Some(live_v4) = probe_public_ipv4_ephemeral().await {
-                            let known_same_ip = tracked_stun_addrs
-                                .iter()
-                                .any(|sa| sa.ip() == std::net::IpAddr::V4(live_v4));
-                            if !known_same_ip {
-                                for stale in tracked_stun_addrs.drain(..) {
-                                    ep_hb.remove_external_addr(&stale).await;
+                    if Instant::now() >= next_probe {
+                        let started = Instant::now();
+                        let ip = probe_public_ipv4_ephemeral().await;
+                        if *stop_rx_hb.borrow() || !running_hb.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if shared_iroh_wan.network_changed_since(started) {
+                            next_probe = Instant::now() + Duration::from_millis(500);
+                            continue;
+                        }
+                        // Android may signal network loss just before a new route is usable.
+                        let retry = network_switched && ip.is_none();
+                        network_switched = false;
+                        let interval = if retry {
+                            Duration::from_secs(5)
+                        } else {
+                            STUN_REFRESH_INTERVAL
+                        };
+                        next_probe = Instant::now() + interval;
+                        if let Some(ip) = ip {
+                            shared_iroh_wan.refresh_external_ip(&ep_hb, ip).await;
+                        }
+                        if let Some(stun) = shared_iroh_wan.cached_stun_outcome() {
+                            let nat = stun.nat_type_code();
+                            let changed = diag_hb.write().ok().and_then(|mut snap| {
+                                if snap.host_nat_type == nat {
+                                    return None;
                                 }
-                                let fresh_sa =
-                                    SocketAddr::new(std::net::IpAddr::V4(live_v4), bound_v4_port);
-                                ep_hb.add_external_addr(fresh_sa).await;
-                                tracked_stun_addrs.push(fresh_sa);
+                                snap.host_nat_type = nat.to_string();
+                                Some(snap.clone())
+                            });
+                            if let Some(snap) = changed {
+                                if let Some(sess) = active_hb.current.lock().ok().and_then(|g| g.clone()) {
+                                    sess.set_host_diag_snapshot(snap);
+                                }
                             }
                         }
                     }
@@ -2018,14 +2245,25 @@ pub unsafe extern "C" fn openuu_start_host(
                                 break;
                             }
                         }
+                        _ = network_hb.changed() => {
+                            network_switched = true;
+                            next_probe = Instant::now() + Duration::from_millis(500);
+                        }
                         res = addr_watcher.updated() => {
                             if res.is_ok() {
                                 // Coalesce rapid interface / QAD / UPnP burst updates into a single HTTP register
                                 tokio::time::sleep(Duration::from_millis(250)).await;
+                                let current = local_v4s();
+                                if !current.is_empty() && !current.iter().any(|ip| previous_v4s.contains(ip)) {
+                                    network_switched = true;
+                                    next_probe = Instant::now() + Duration::from_millis(500);
+                                }
+                                previous_v4s = current;
                             } else {
                                 break;
                             }
                         }
+                        _ = tokio::time::sleep_until(next_probe.into()) => {}
                         _ = tokio::time::sleep(Duration::from_secs(60)) => {}
                     }
                 }
@@ -2828,9 +3066,8 @@ unsafe fn openuu_connect_smart_inner(
         // Happy-Eyeballs Concurrent Multi-Path Race:
         // Races Same-Subnet Unicast LAN QUIC + Public Direct QUIC (IPv6 / Port-Forward)
         // + Iroh (concurrent UDP hole-punching + Relay) in parallel!
-        // - Same-subnet LAN gets a 180ms head-start so true LAN wins cleanly in ~5ms
-        //   while mismatched private subnets (e.g. 192.168.1.x at two different sites)
-        //   only add 180ms instead of a 900ms serial stall.
+        // A short LAN lead avoids unnecessary WAN setup on a real LAN without
+        // penalizing two different sites that happen to use the same /24.
         // - Public Direct QUIC races concurrently from t=0ms instead of waiting 22s for Iroh timeout.
         // ====================================================================
         let Some(mut ep_addr) = target_ep_addr else {
@@ -2878,20 +3115,10 @@ unsafe fn openuu_connect_smart_inner(
                 let Some(fp) = pinned_fp else {
                     return Vec::new();
                 };
-                let mut tried_ips: Vec<std::net::IpAddr> = Vec::new();
-                let mut out = Vec::new();
-                for sa in &t.direct_addrs {
-                    let ip = sa.ip();
-                    if is_lan_or_private_ip(ip) || tried_ips.contains(&ip) {
-                        continue;
-                    }
-                    tried_ips.push(ip);
-                    out.push((SocketAddr::new(ip, t.lan_quic_port), fp.clone()));
-                    if out.len() >= 2 {
-                        break;
-                    }
-                }
-                out
+                t.public_quic_candidates()
+                    .into_iter()
+                    .map(|addr| (addr, fp.clone()))
+                    .collect()
             })
             .unwrap_or_default();
 
@@ -2924,7 +3151,13 @@ unsafe fn openuu_connect_smart_inner(
         }
 
         let dial_timeout = Duration::from_secs(22);
-        let first_dial_timeout = if has_warm_ep {
+        let recent_reconnect = !has_warm_ep && resolved_ticket.as_ref().is_some_and(|ticket| {
+            !ticket.relay_urls.is_empty() && cur_id.trusted_peers.get(&ticket.device_id)
+                .is_some_and(|peer| recent_relay_peer(peer, &ticket.endpoint_id, now_epoch_ms()))
+        });
+        let first_dial_timeout = if recent_reconnect {
+            Duration::from_secs(8)
+        } else if has_warm_ep {
             Duration::from_secs(14)
         } else {
             dial_timeout
@@ -2985,9 +3218,7 @@ unsafe fn openuu_connect_smart_inner(
             let attempt_seq_iroh = Arc::clone(&attempt_seq);
             race_set.spawn(async move {
                 if has_lan_headstart {
-                    // Brief 180ms head-start so true same-LAN unicast wins cleanly without
-                    // needlessly racing a relay session, while avoiding a 900ms serial stall.
-                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
                 }
                 let emit_iroh = |msg: &str| {
                     if attempt_seq_iroh.load(Ordering::SeqCst) == attempt_id {
@@ -3035,10 +3266,22 @@ unsafe fn openuu_connect_smart_inner(
                     transport,
                     client_lease,
                 } => {
-                    winner = Some(DialWinner::Iroh {
-                        transport,
-                        client_lease,
-                    });
+                    // Prefer a verified direct connection if both dials are
+                    // already ready. Never hold a working relay for a timeout.
+                    if transport.link_telemetry().is_some_and(|t| t.mode == crate::wan::LinkMode::WanRelay) {
+                        while let Some(result) = race_set.try_join_next() {
+                            if let Ok(DialRaceOutcome::DirectReady { is_lan, transport }) = result {
+                                winner = Some(DialWinner::Direct { is_lan, transport });
+                                break;
+                            }
+                        }
+                    }
+                    if winner.is_none() {
+                        winner = Some(DialWinner::Iroh {
+                            transport,
+                            client_lease,
+                        });
+                    }
                     break;
                 }
                 DialRaceOutcome::IrohFailed(e) => {
@@ -3060,6 +3303,8 @@ unsafe fn openuu_connect_smart_inner(
             return;
         }
 
+        // No application Hello or PIN has been sent on a failed dial.
+        let retry_cold_dial = recent_reconnect && winner.is_none();
         let mut direct_handshake_failed = false;
         let mut connect_res: crate::error::Result<(
             Arc<PeerSession>,
@@ -3222,7 +3467,7 @@ unsafe fn openuu_connect_smart_inner(
                     }
                 }
 
-                if refreshed_ticket || has_warm_ep || direct_handshake_failed {
+                if retry_cold_dial || refreshed_ticket || has_warm_ep || direct_handshake_failed {
                     if !is_current() {
                         return;
                     }
@@ -3234,8 +3479,13 @@ unsafe fn openuu_connect_smart_inner(
                     if let Ok((fresh_ep, retry_lease)) =
                         acquire_shared_iroh_for_client(&shared_iroh, &identity_arc).await
                     {
+                        let retry_timeout = if retry_cold_dial {
+                            dial_timeout - first_dial_timeout
+                        } else {
+                            dial_timeout
+                        };
                         connect_res = match tokio::time::timeout(
-                            dial_timeout,
+                            retry_timeout,
                             connect_via_iroh_with_progress(
                                 &fresh_ep,
                                 &cur_id,
@@ -3251,7 +3501,7 @@ unsafe fn openuu_connect_smart_inner(
                             }
                             Ok(Err(e)) => Err(e),
                             Err(_) => Err(crate::error::OpenUUError::Wan(
-                                "重试连接超时（22s）：请检查双方网络/代理或自建中继连通性".into(),
+                                format!("重试连接超时（{}s）：请检查双方网络/代理或自建中继连通性", retry_timeout.as_secs()),
                             )),
                         };
                     }
@@ -3377,7 +3627,7 @@ pub unsafe extern "C" fn openuu_disconnect(rt: *mut OpenUURuntime) {
     }
     let rt = &*rt;
     rt.cancel_in_flight_connect();
-    if let Ok(mut guard) = rt.active_session.lock() {
+    if let Ok(mut guard) = rt.active_session.current.lock() {
         if let Some(session) = guard.take() {
             session.close();
         }
@@ -3426,7 +3676,7 @@ pub unsafe extern "C" fn openuu_update_host_diag_state(
         if let Ok(mut g) = rt_ref.host_diag_state.write() {
             *g = snap.clone();
         }
-        if let Ok(g) = rt_ref.active_session.lock() {
+        if let Ok(g) = rt_ref.active_session.current.lock() {
             if let Some(sess) = g.as_ref() {
                 sess.set_host_diag_snapshot(snap);
             }
@@ -3463,7 +3713,11 @@ fn enrich_diag_report(
         if cand.has_public_ipv4 {
             rep.remote_has_public_ipv4 = true;
         }
-        if rep.remote_nat_type.is_empty() || rep.remote_nat_type == "unknown" {
+        // A current host can explicitly report inconclusive STUN results.
+        // Use ticket heuristics only when no measurement was reported.
+        if rep.remote_nat_type.is_empty()
+            || (!rep.probe_supported && rep.remote_nat_type == "unknown")
+        {
             rep.remote_nat_type = cand.nat_type_hint;
         }
     }
@@ -3509,7 +3763,7 @@ pub unsafe extern "C" fn openuu_diagnose_active_session(
             return -1;
         }
         let rt_ref = &*rt;
-        let Some(session) = rt_ref.active_session.lock().ok().and_then(|g| g.clone()) else {
+        let Some(session) = rt_ref.active_session.current.lock().ok().and_then(|g| g.clone()) else {
             return -3;
         };
         let shared_iroh = Arc::clone(&rt_ref.shared_iroh);
@@ -3534,10 +3788,7 @@ pub unsafe extern "C" fn openuu_diagnose_active_session(
                 if let Some(n) = cached_nat {
                     n
                 } else {
-                    crate::wan::probe_stun_nat_mapping(0)
-                        .await
-                        .nat_type_code()
-                        .to_string()
+                    crate::wan::diagnose_nat_type().await.to_string()
                 }
             };
             let diag_fut = session.run_link_diagnostics(true, 0, "", "", false, |step| {
@@ -4111,10 +4362,7 @@ pub unsafe extern "C" fn openuu_diagnose_target(
                         if let Some(n) = cached_nat {
                             n
                         } else {
-                            crate::wan::probe_stun_nat_mapping(0)
-                                .await
-                                .nat_type_code()
-                                .to_string()
+                            crate::wan::diagnose_nat_type().await.to_string()
                         }
                     };
                     let diag_fut = session.run_link_diagnostics(
@@ -4166,30 +4414,20 @@ pub unsafe extern "C" fn openuu_notify_network_change(rt: *mut OpenUURuntime) {
         return;
     }
     let rt = &*rt;
-    let now_ms = now_epoch_ms();
-    let prev_ms = rt
-        .shared_iroh
-        .last_network_change_ms
-        .load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev_ms) < 400 {
+    let now = Instant::now();
+    let shared = Arc::clone(&rt.shared_iroh);
+    if !shared.network_change.send_if_modified(|last| {
+        if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(400)) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }) {
         return;
     }
-    rt.shared_iroh
-        .last_network_change_ms
-        .store(now_ms, Ordering::Relaxed);
-
-    if rt.shared_iroh.is_in_use() {
-        if let Some(ep) = rt.shared_iroh.current_live_endpoint() {
-            rt.tokio_rt.spawn(async move {
-                ep.network_change().await;
-            });
-        }
-    } else {
-        let shared = Arc::clone(&rt.shared_iroh);
-        rt.tokio_rt.spawn(async move {
-            close_shared_iroh_if_idle(&shared).await;
-        });
-    }
+    rt.tokio_rt.spawn(async move {
+        refresh_or_reset_shared_iroh(&shared, Some(now)).await;
+    });
 }
 
 #[no_mangle]
@@ -4201,7 +4439,7 @@ pub unsafe extern "C" fn openuu_stop_host(rt: *mut OpenUURuntime) {
     rt.host_running.store(false, Ordering::SeqCst);
     rt.stop_host_wan_signal_and_release_lease();
 
-    if let Ok(mut guard) = rt.active_session.lock() {
+    if let Ok(mut guard) = rt.active_session.current.lock() {
         if let Some(session) = guard.take() {
             session.close();
         }
@@ -4224,9 +4462,6 @@ pub unsafe extern "C" fn openuu_stop_host(rt: *mut OpenUURuntime) {
     if let Ok(mut disc_guard) = rt.discovery.lock() {
         *disc_guard = None;
     }
-    if let Ok(mut cb_guard) = rt.host_control_cb.lock() {
-        *cb_guard = None;
-    }
 }
 
 #[no_mangle]
@@ -4248,9 +4483,12 @@ pub unsafe extern "C" fn openuu_send_video_frame(
     let Ok(codec) = VideoCodec::try_from(codec) else {
         return -2;
     };
-    let Some(session) = rt.active_session.lock().ok().and_then(|g| g.clone()) else {
+    let Some(session) = rt.active_session.current.lock().ok().and_then(|g| g.clone()) else {
         return -3;
     };
+    if session.switching_capture.load(Ordering::Acquire) {
+        return 1;
+    }
     let payload = Bytes::copy_from_slice(slice::from_raw_parts(data, data_len));
     let frame = VideoFrame {
         codec,
@@ -4261,22 +4499,7 @@ pub unsafe extern "C" fn openuu_send_video_frame(
         height,
         payload,
     };
-    let rc = session.submit_video_frame_realtime(rt.tokio_rt, &frame);
-    if rc == 1 {
-        let now_ms = now_epoch_ms();
-        let prev_ms = rt.last_congestion_emit_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev_ms) >= 1500
-            && rt
-                .last_congestion_emit_ms
-                .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            if let Some((cb, cb_ctx)) = rt.host_control_cb.lock().ok().and_then(|g| *g) {
-                emit_control_json(Some(cb), cb_ctx, &ControlEventJson::CongestionHint { window_id });
-            }
-        }
-    }
-    rc
+    session.submit_video_frame_realtime(rt.tokio_rt, &frame)
 }
 
 #[no_mangle]
@@ -4315,9 +4538,12 @@ pub unsafe extern "C" fn openuu_send_audio_frame(
     let Ok(codec) = AudioCodec::try_from(codec) else {
         return -2;
     };
-    let Some(session) = rt.active_session.lock().ok().and_then(|g| g.clone()) else {
+    let Some(session) = rt.active_session.current.lock().ok().and_then(|g| g.clone()) else {
         return -3;
     };
+    if session.switching_capture.load(Ordering::Acquire) {
+        return 1;
+    }
     let payload = Bytes::copy_from_slice(slice::from_raw_parts(data, data_len));
     let frame = AudioFrame {
         codec,
@@ -4380,9 +4606,14 @@ pub unsafe extern "C" fn openuu_send_stream_quality(
 }
 
 fn send_control_async(rt: &OpenUURuntime, payload: pb::control_envelope::Payload) -> i32 {
-    let Some(session) = rt.active_session.lock().ok().and_then(|g| g.clone()) else {
+    let Some(session) = rt.active_session.current.lock().ok().and_then(|g| g.clone()) else {
         return -3;
     };
+    if matches!(&payload, pb::control_envelope::Payload::WindowTopology(_))
+        && session.switching_capture.load(Ordering::Acquire)
+    {
+        return 1;
+    }
     let env = pb::ControlEnvelope {
         seq: rt.next_seq(),
         payload: Some(payload),
@@ -4936,7 +5167,7 @@ pub unsafe extern "C" fn openuu_send_file_blob(
         return -4;
     };
     let rt_ref = &*rt;
-    let session = match rt_ref.active_session.lock().ok().and_then(|g| g.clone()) {
+    let session = match rt_ref.active_session.current.lock().ok().and_then(|g| g.clone()) {
         Some(s) => s,
         None => return -5,
     };
@@ -5232,15 +5463,102 @@ pub unsafe extern "C" fn openuu_adb_exec_shell_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc as std_mpsc;
+    use std::any::Any;
+    use std::sync::{mpsc as std_mpsc, LazyLock};
     use std::time::Duration;
+
+    #[test]
+    fn cold_reconnect_only_shortens_a_recent_matching_relay_dial() {
+        let peer = TrustedPeer {
+            endpoint_id: "known".into(),
+            last_relay_url: "https://relay.invalid".into(),
+            last_connected_ms: 1000,
+            device_id: String::new(),
+            device_name: String::new(),
+            device_code: String::new(),
+            cert_fingerprint: String::new(),
+            last_ticket: String::new(),
+            allow_inbound: false,
+        };
+        assert!(recent_relay_peer(&peer, "known", 1050));
+        assert!(!recent_relay_peer(&peer, "another", 1050));
+        assert!(!recent_relay_peer(&peer, "known", 900));
+        assert!(!recent_relay_peer(&peer, "known", 301_000));
+    }
+
+    #[test]
+    fn replaced_session_can_no_longer_dispatch_buffered_callbacks() {
+        let old = Arc::new(1);
+        let slot = Mutex::new(Some(old.clone()));
+        let current = Arc::downgrade(&old);
+        assert!(is_current_session(&slot, &current));
+        let new = Arc::new(1);
+        slot.lock().unwrap().replace(new.clone());
+        assert!(!is_current_session(&slot, &current));
+        assert!(is_current_session(&slot, &Arc::downgrade(&new)));
+        slot.lock().unwrap().take();
+        assert!(!is_current_session(&slot, &Arc::downgrade(&new)));
+    }
 
     static FFI_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    // The shared Tokio runtime outlives each test. Pass opaque IDs through FFI
+    // so an in-flight callback can finish and a late one cannot touch a new test.
+    type CallbackMap = HashMap<usize, Arc<dyn Any + Send + Sync>>;
+    static CALLBACKS: LazyLock<Mutex<CallbackMap>> = LazyLock::new(Mutex::default);
+
+    struct TestCallback(usize);
+
+    impl TestCallback {
+        fn new(value: impl Any + Send + Sync) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            CALLBACKS.lock().unwrap().insert(id, Arc::new(value));
+            Self(id)
+        }
+
+        fn channel<T: Send + 'static>() -> (Self, std_mpsc::Receiver<T>) {
+            let (tx, rx) = std_mpsc::channel();
+            (Self::new(tx), rx)
+        }
+
+        fn as_ptr(&self) -> *mut c_void {
+            self.0 as *mut c_void
+        }
+
+        fn get<T: Any + Send + Sync>(ctx: *mut c_void) -> Option<Arc<T>> {
+            let value = CALLBACKS.lock().ok()?.get(&(ctx as usize))?.clone();
+            value.downcast().ok()
+        }
+    }
+
+    impl Drop for TestCallback {
+        fn drop(&mut self) {
+            CALLBACKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    #[test]
+    fn relay_budget_is_a_flat_local_callback_and_zero_clears_it() {
+        for (edge, fps, kbps) in [(1600, 28, 2700), (0, 0, 0)] {
+            let event = ControlEventJson::RelayBudget(crate::transport::RelayBudget {
+                max_long_edge: edge, max_fps: fps, max_bitrate_kbps: kbps,
+            });
+            assert_eq!(serde_json::to_value(event).unwrap(), serde_json::json!({
+                "type": "relay_budget", "max_long_edge": edge,
+                "max_fps": fps, "max_bitrate_kbps": kbps,
+            }));
+        }
+    }
+
     extern "C" fn test_ctrl_cb(ctx: *mut c_void, json_ptr: *const c_char) {
-        unsafe {
-            let tx = &*(ctx as *const std_mpsc::Sender<String>);
-            let s = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
+        if let Some(tx) = TestCallback::get::<std_mpsc::Sender<String>>(ctx) {
+            let s = unsafe { CStr::from_ptr(json_ptr) }
+                .to_string_lossy()
+                .into_owned();
             let _ = tx.send(s);
         }
     }
@@ -5255,9 +5573,9 @@ mod tests {
         data: *const u8,
         data_len: usize,
     ) {
-        unsafe {
-            let tx = &*(ctx as *const std_mpsc::Sender<(u8, u8, u32, u64, Vec<u8>)>);
-            let bytes = slice::from_raw_parts(data, data_len).to_vec();
+        type Sample = (u8, u8, u32, u64, Vec<u8>);
+        if let Some(tx) = TestCallback::get::<std_mpsc::Sender<Sample>>(ctx) {
+            let bytes = unsafe { slice::from_raw_parts(data, data_len) }.to_vec();
             let _ = tx.send((codec, channels, sample_rate, timestamp_us, bytes));
         }
     }
@@ -5349,8 +5667,7 @@ mod tests {
             let client_rt = openuu_runtime_create(client_name.as_ptr());
             assert!(!host_rt.is_null() && !client_rt.is_null());
 
-            let (tx, rx) = std_mpsc::channel::<String>();
-            let tx_ptr = (&tx as *const std_mpsc::Sender<String>) as *mut c_void;
+            let (tx, rx) = TestCallback::channel::<String>();
 
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
@@ -5361,7 +5678,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                tx_ptr,
+                tx.as_ptr(),
             );
             assert!(port > 0);
             let pin = CStr::from_ptr(pin_buf.as_ptr())
@@ -5402,10 +5719,9 @@ mod tests {
             }
             assert!(found_mouse, "host should receive mouse JSON");
 
-            let (aud_tx, aud_rx) = std_mpsc::channel::<(u8, u8, u32, u64, Vec<u8>)>();
-            let aud_tx_ptr = (&aud_tx as *const _) as *mut c_void;
+            let (aud_tx, aud_rx) = TestCallback::channel::<(u8, u8, u32, u64, Vec<u8>)>();
             assert_eq!(
-                openuu_set_audio_callback(client_rt, Some(test_audio_cb), aud_tx_ptr),
+                openuu_set_audio_callback(client_rt, Some(test_audio_cb), aud_tx.as_ptr()),
                 0
             );
             assert_eq!(openuu_send_audio_control(client_rt, true, true), 0);
@@ -5473,8 +5789,8 @@ mod tests {
             let sess_a = openuu_runtime_create(cname.as_ptr());
             let sess_b = openuu_runtime_create(cname.as_ptr());
 
-            let (tx_a, rx_a) = std_mpsc::channel::<String>();
-            let (tx_b, rx_b) = std_mpsc::channel::<String>();
+            let (tx_a, rx_a) = TestCallback::channel::<String>();
+            let (tx_b, rx_b) = TestCallback::channel::<String>();
 
             let mut pin_a_buf = [0 as c_char; 16];
             let port_a = openuu_start_host(
@@ -5485,7 +5801,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&tx_a as *const _) as *mut c_void,
+                tx_a.as_ptr(),
             );
             let pin_a = CStr::from_ptr(pin_a_buf.as_ptr()).to_str().unwrap().to_string();
 
@@ -5498,7 +5814,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&tx_b as *const _) as *mut c_void,
+                tx_b.as_ptr(),
             );
             let pin_b = CStr::from_ptr(pin_b_buf.as_ptr()).to_str().unwrap().to_string();
 
@@ -5579,7 +5895,7 @@ mod tests {
             let client_rt = openuu_runtime_create_with_dir(c_name.as_ptr(), c_dir.as_ptr());
             assert!(!host_rt.is_null() && !client_rt.is_null());
 
-            let (tx, rx) = std_mpsc::channel::<String>();
+            let (tx, rx) = TestCallback::channel::<String>();
             let mut pin_buf = [0 as c_char; 16];
             let host_port = openuu_start_host(
                 host_rt,
@@ -5589,7 +5905,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&tx as *const _) as *mut c_void,
+                tx.as_ptr(),
             );
             assert!(host_port > 0);
             let pin = CStr::from_ptr(pin_buf.as_ptr()).to_str().unwrap().to_string();
@@ -5653,9 +5969,8 @@ mod tests {
     }
 
     extern "C" fn test_status_cb(ctx: *mut c_void, status: *const c_char) {
-        unsafe {
-            let tx = &*(ctx as *const std_mpsc::Sender<String>);
-            if let Ok(s) = CStr::from_ptr(status).to_str() {
+        if let Some(tx) = TestCallback::get::<std_mpsc::Sender<String>>(ctx) {
+            if let Ok(s) = unsafe { CStr::from_ptr(status) }.to_str() {
                 let _ = tx.send(s.to_string());
             }
         }
@@ -5693,7 +6008,7 @@ mod tests {
             assert!(host_port > 0);
             let pin = CStr::from_ptr(pin_buf.as_ptr()).to_str().unwrap().to_string();
 
-            let (status_tx, status_rx) = std_mpsc::channel::<String>();
+            let (status_tx, status_rx) = TestCallback::channel::<String>();
             let ip_c = CString::new("127.0.0.1").unwrap();
             let pin_c = CString::new(pin).unwrap();
             assert_eq!(
@@ -5705,7 +6020,7 @@ mod tests {
                     None,
                     None,
                     Some(test_status_cb),
-                    (&status_tx as *const _) as *mut c_void,
+                    status_tx.as_ptr(),
                 ),
                 0
             );
@@ -5746,7 +6061,7 @@ mod tests {
                     None,
                     None,
                     Some(test_status_cb),
-                    (&status_tx as *const _) as *mut c_void,
+                    status_tx.as_ptr(),
                 ),
                 0
             );
@@ -5782,8 +6097,7 @@ mod tests {
             let client_rt = openuu_runtime_create_with_dir(c_name.as_ptr(), c_dir.as_ptr());
             assert!(!host_rt.is_null() && !client_rt.is_null());
 
-            let (ctrl_tx, ctrl_rx) = std_mpsc::channel::<String>();
-            let ctrl_tx_ptr = (&ctrl_tx as *const std_mpsc::Sender<String>) as *mut c_void;
+            let (ctrl_tx, ctrl_rx) = TestCallback::channel::<String>();
 
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
@@ -5810,7 +6124,7 @@ mod tests {
                     Some(test_ctrl_cb),
                     None,
                     None,
-                    ctrl_tx_ptr,
+                    ctrl_tx.as_ptr(),
                 ),
                 0
             );
@@ -5854,6 +6168,129 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tmp_h);
             let _ = std::fs::remove_dir_all(&tmp_c);
         }
+    }
+
+    async fn local_iroh_entry() -> SharedIrohEntry {
+        crate::transport::init_crypto();
+        let external = "203.0.113.1:50123".parse().unwrap();
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .relay_mode(iroh::RelayMode::Disabled)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .external_addr(external)
+            .bind()
+            .await
+            .unwrap();
+        let port = endpoint.bound_sockets()[0].port();
+        SharedIrohEntry {
+            endpoint,
+            stun: StunProbeOutcome {
+                bound_v4_port: port,
+                external_addrs: vec![external],
+                symmetric_nat: false,
+                servers_queried: 2,
+                servers_responded: 2,
+            },
+            probe_started: Instant::now(),
+            forwarding_hint: None,
+            relay_key: RelayBindKey::from_wan(&WanConfig::default()),
+            preferred_port: port,
+        }
+    }
+
+    #[tokio::test]
+    async fn ffi_shared_iroh_mapping_rotates_fixed_hint_without_inventing_measurements() {
+        let shared = SharedIrohState::new();
+        let entry = local_iroh_entry().await;
+        let ep = entry.endpoint.clone();
+        let old = entry.stun.external_addrs[0];
+        let hint = SocketAddr::new("203.113.0.2".parse().unwrap(), entry.preferred_port);
+        let id = DeviceIdentity::ephemeral("offline-host").unwrap();
+        assert!(ep.addr().ip_addrs().any(|sa| *sa == old));
+        assert!(!OpenUUTicket::from_endpoint(&ep, &id, 0)
+            .direct_addrs
+            .contains(&old));
+        *shared.entry.lock().unwrap() = Some(entry);
+        shared
+            .refresh_external_ip(&ep, "203.0.113.1".parse().unwrap())
+            .await;
+        assert_eq!(
+            shared.cached_stun_outcome().unwrap().external_addrs,
+            vec![old]
+        );
+        let mut watcher = ep.watch_addr();
+        shared
+            .refresh_external_ip(&ep, "203.113.0.2".parse().unwrap())
+            .await;
+        assert_eq!(
+            shared.cached_stun_outcome().unwrap().nat_type_code(),
+            "unknown"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = watcher.get();
+                if current.ip_addrs().any(|a| *a == hint) && !current.ip_addrs().any(|a| *a == old)
+                {
+                    break;
+                }
+                watcher.updated().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(OpenUUTicket::from_endpoint(&ep, &id, 0)
+            .direct_addrs
+            .contains(&hint));
+        ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn ffi_shared_iroh_mapping_never_advertises_a_random_port_as_forwarded() {
+        let mut entry = local_iroh_entry().await;
+        entry.preferred_port = 0;
+        let old = entry.stun.external_addrs.clone();
+        let update = entry.update_public_ip("203.113.0.2".parse().unwrap());
+        assert_eq!(update, Some((old, None)));
+        assert_eq!(entry.stun.nat_type_code(), "unknown");
+        assert!(entry
+            .update_public_ip("203.113.0.3".parse().unwrap())
+            .is_none());
+        entry.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn ffi_shared_iroh_mapping_reuses_active_endpoint_and_retries_failed_idle_probe() {
+        let shared = Arc::new(SharedIrohState::new());
+        let mut entry = local_iroh_entry().await;
+        entry.probe_started -= STUN_REFRESH_INTERVAL;
+        assert!(entry.can_reuse_idle(&shared));
+        entry.stun.external_addrs.clear();
+        assert!(!entry.can_reuse_idle(&shared));
+        entry.probe_started = Instant::now();
+        assert!(entry.can_reuse_idle(&shared));
+        let ep = entry.endpoint.clone();
+        let now = Instant::now();
+        let before_bind = entry.probe_started - Duration::from_secs(1);
+        shared.network_change.send_replace(Some(now));
+        assert!(!entry.can_reuse_idle(&shared));
+        *shared.entry.lock().unwrap() = Some(entry);
+        refresh_or_reset_shared_iroh(&shared, Some(before_bind)).await;
+        assert!(
+            !ep.is_closed(),
+            "a delayed old notification cannot close a fresh bind"
+        );
+        let lease = SharedIrohClientLease::new(Arc::clone(&shared));
+        refresh_or_reset_shared_iroh(&shared, Some(now)).await;
+        assert!(!ep.is_closed());
+        assert_eq!(
+            shared.cached_stun_outcome().unwrap().nat_type_code(),
+            "unknown"
+        );
+        drop(lease);
+        refresh_or_reset_shared_iroh(&shared, Some(now)).await;
+        assert!(ep.is_closed());
     }
 
     #[test]
@@ -6007,7 +6444,7 @@ mod tests {
             assert_eq!(openuu_set_wan_config_json(host_rt, offline_wan.as_ptr()), 0);
             assert_eq!(openuu_set_wan_config_json(phone_rt, offline_wan.as_ptr()), 0);
 
-            let (ctrl_tx, ctrl_rx) = std_mpsc::channel::<String>();
+            let (ctrl_tx, ctrl_rx) = TestCallback::channel::<String>();
             let mut pin_buf = [0 as c_char; 16];
             let bound_port = openuu_start_host(
                 host_rt,
@@ -6017,7 +6454,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&ctrl_tx as *const _) as *mut c_void,
+                ctrl_tx.as_ptr(),
             );
             assert!(bound_port > 0);
             let pin = CStr::from_ptr(pin_buf.as_ptr()).to_str().unwrap().to_string();
@@ -6138,17 +6575,19 @@ mod tests {
     }
 
     extern "C" fn test_ctx_ctrl_cb(ctx: *mut c_void, json_ptr: *const c_char) {
-        unsafe {
-            let ev_ctx = &*(ctx as *const TestEventCtx);
-            let s = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
+        if let Some(ev_ctx) = TestCallback::get::<TestEventCtx>(ctx) {
+            let s = unsafe { CStr::from_ptr(json_ptr) }
+                .to_string_lossy()
+                .into_owned();
             let _ = ev_ctx.ctrl_tx.send(s);
         }
     }
 
     extern "C" fn test_ctx_status_cb(ctx: *mut c_void, msg_ptr: *const c_char) {
-        unsafe {
-            let ev_ctx = &*(ctx as *const TestEventCtx);
-            let s = CStr::from_ptr(msg_ptr).to_string_lossy().into_owned();
+        if let Some(ev_ctx) = TestCallback::get::<TestEventCtx>(ctx) {
+            let s = unsafe { CStr::from_ptr(msg_ptr) }
+                .to_string_lossy()
+                .into_owned();
             let _ = ev_ctx.status_tx.send(s);
         }
     }
@@ -6187,17 +6626,17 @@ mod tests {
 
             let (h_ctrl_tx, h_ctrl_rx) = std_mpsc::channel::<String>();
             let (h_stat_tx, h_stat_rx) = std_mpsc::channel::<String>();
-            let host_ctx = TestEventCtx {
+            let host_ctx = TestCallback::new(TestEventCtx {
                 ctrl_tx: h_ctrl_tx,
                 status_tx: h_stat_tx,
-            };
+            });
 
             let (c_ctrl_tx, _c_ctrl_rx) = std_mpsc::channel::<String>();
             let (c_stat_tx, c_stat_rx) = std_mpsc::channel::<String>();
-            let client_ctx = TestEventCtx {
+            let client_ctx = TestCallback::new(TestEventCtx {
                 ctrl_tx: c_ctrl_tx,
                 status_tx: c_stat_tx,
-            };
+            });
 
             let mut pin_buf = [0 as c_char; 16];
             let bound_port = openuu_start_host(
@@ -6208,7 +6647,7 @@ mod tests {
                 Some(test_ctx_ctrl_cb),
                 None,
                 Some(test_ctx_status_cb),
-                (&host_ctx as *const TestEventCtx) as *mut c_void,
+                host_ctx.as_ptr(),
             );
             assert!(bound_port > 0);
             let pin = CStr::from_ptr(pin_buf.as_ptr()).to_str().unwrap().to_string();
@@ -6273,7 +6712,7 @@ mod tests {
                     Some(test_ctx_ctrl_cb),
                     None,
                     Some(test_ctx_status_cb),
-                    (&client_ctx as *const TestEventCtx) as *mut c_void,
+                    client_ctx.as_ptr(),
                 ),
                 0
             );
@@ -6374,10 +6813,10 @@ mod tests {
 
             let (h_ctrl_tx, h_ctrl_rx) = std_mpsc::channel::<String>();
             let (h_stat_tx, h_stat_rx) = std_mpsc::channel::<String>();
-            let host_ctx = TestEventCtx {
+            let host_ctx = TestCallback::new(TestEventCtx {
                 ctrl_tx: h_ctrl_tx,
                 status_tx: h_stat_tx,
-            };
+            });
 
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
@@ -6388,7 +6827,7 @@ mod tests {
                 Some(test_ctx_ctrl_cb),
                 None,
                 Some(test_ctx_status_cb),
-                (&host_ctx as *const TestEventCtx) as *mut c_void,
+                host_ctx.as_ptr(),
             );
             assert!(port > 0);
             let host_ip = CString::new("127.0.0.1").unwrap();
@@ -6518,7 +6957,7 @@ mod tests {
             assert_eq!(openuu_set_wan_config_json(host_rt, offline_wan.as_ptr()), 0);
             assert_eq!(openuu_set_wan_config_json(client_rt, offline_wan.as_ptr()), 0);
 
-            let (h_ctrl_tx, h_ctrl_rx) = std_mpsc::channel::<String>();
+            let (h_ctrl_tx, h_ctrl_rx) = TestCallback::channel::<String>();
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
                 host_rt,
@@ -6528,7 +6967,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&h_ctrl_tx as *const _) as *mut c_void,
+                h_ctrl_tx.as_ptr(),
             );
             assert!(port > 0);
             let pin = CStr::from_ptr(pin_buf.as_ptr()).to_str().unwrap().to_string();
@@ -6714,7 +7153,7 @@ mod tests {
 
             let host_rt = openuu_runtime_create_with_dir(h_name.as_ptr(), h_dir.as_ptr());
             let client_rt = openuu_runtime_create_with_dir(c_name.as_ptr(), c_dir.as_ptr());
-            let (h_ctrl_tx, h_ctrl_rx) = std_mpsc::channel::<String>();
+            let (h_ctrl_tx, h_ctrl_rx) = TestCallback::channel::<String>();
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
                 host_rt,
@@ -6724,7 +7163,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&h_ctrl_tx as *const _) as *mut c_void,
+                h_ctrl_tx.as_ptr(),
             );
             assert!(port > 0);
 
@@ -6782,6 +7221,25 @@ mod tests {
     }
 
     #[test]
+    fn ffi_ticket_does_not_override_an_inconclusive_stun_measurement() {
+        let ticket: OpenUUTicket = serde_json::from_value(serde_json::json!({
+            "v": 1, "endpoint_id": "test", "direct_addrs": ["113.108.12.34:39482"]
+        }))
+        .unwrap();
+        let mut report = LinkDiagReport {
+            probe_supported: true,
+            remote_nat_type: "unknown".to_string(),
+            ..Default::default()
+        };
+        enrich_diag_report(&mut report, None, Some(&ticket));
+        assert_eq!(report.remote_nat_type, "unknown");
+        assert!(report.remote_has_public_ipv4);
+        report.probe_supported = false;
+        enrich_diag_report(&mut report, None, Some(&ticket));
+        assert_eq!(report.remote_nat_type, "cone");
+    }
+
+    #[test]
     fn ffi_link_diagnostics_live_and_non_evicting_standalone() {
         unsafe {
             let suffix = now_epoch_ms();
@@ -6803,14 +7261,7 @@ mod tests {
             let client1_rt = openuu_runtime_create_with_dir(c1_name.as_ptr(), c1_dir.as_ptr());
             let client2_rt = openuu_runtime_create_with_dir(c2_name.as_ptr(), c2_dir.as_ptr());
 
-            extern "C" fn status_sink(ctx: *mut c_void, msg: *const c_char) {
-                let tx = unsafe { &*(ctx as *const std::sync::mpsc::Sender<String>) };
-                let s = unsafe { CStr::from_ptr(msg).to_string_lossy().into_owned() };
-                let _ = tx.send(s);
-            }
-
-            let (c1_status_tx, c1_status_rx) = std::sync::mpsc::channel::<String>();
-            let c1_status_ptr = &c1_status_tx as *const _ as *mut c_void;
+            let (c1_status_tx, c1_status_rx) = TestCallback::channel::<String>();
 
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
@@ -6841,8 +7292,8 @@ mod tests {
                     pin_c.as_ptr(),
                     None,
                     None,
-                    Some(status_sink),
-                    c1_status_ptr,
+                    Some(test_ctrl_cb),
+                    c1_status_tx.as_ptr(),
                 ),
                 0
             );
@@ -6859,8 +7310,7 @@ mod tests {
 
             // 2. Run standalone `openuu_diagnose_target` from Client 2 and ensure it succeeds AND does NOT evict Client 1!
             let target_c = CString::new(format!("127.0.0.1:{port}")).unwrap();
-            let (diag2_res_tx, diag2_res_rx) = std::sync::mpsc::channel::<String>();
-            let diag2_res_ptr = &diag2_res_tx as *const _ as *mut c_void;
+            let (diag2_res_tx, diag2_res_rx) = TestCallback::channel::<String>();
             assert_eq!(
                 openuu_diagnose_target(
                     client2_rt,
@@ -6868,8 +7318,8 @@ mod tests {
                     port,
                     pin_c.as_ptr(),
                     None,
-                    Some(status_sink),
-                    diag2_res_ptr,
+                    Some(test_ctrl_cb),
+                    diag2_res_tx.as_ptr(),
                 ),
                 0
             );
@@ -6897,14 +7347,13 @@ mod tests {
             }
 
             // 3. Run `openuu_diagnose_active_session` directly on Client 1's live session!
-            let (diag1_res_tx, diag1_res_rx) = std::sync::mpsc::channel::<String>();
-            let diag1_res_ptr = &diag1_res_tx as *const _ as *mut c_void;
+            let (diag1_res_tx, diag1_res_rx) = TestCallback::channel::<String>();
             assert_eq!(
                 openuu_diagnose_active_session(
                     client1_rt,
                     None,
-                    Some(status_sink),
-                    diag1_res_ptr,
+                    Some(test_ctrl_cb),
+                    diag1_res_tx.as_ptr(),
                 ),
                 0
             );
@@ -6945,8 +7394,8 @@ mod tests {
 
             let host_rt = openuu_runtime_create_with_dir(h_name.as_ptr(), h_dir.as_ptr());
             let client_rt = openuu_runtime_create_with_dir(c_name.as_ptr(), c_dir.as_ptr());
-            let (h_ctrl_tx, h_ctrl_rx) = std_mpsc::channel::<String>();
-            let (c_ctrl_tx, c_ctrl_rx) = std_mpsc::channel::<String>();
+            let (h_ctrl_tx, h_ctrl_rx) = TestCallback::channel::<String>();
+            let (c_ctrl_tx, c_ctrl_rx) = TestCallback::channel::<String>();
             let mut pin_buf = [0 as c_char; 16];
             let port = openuu_start_host(
                 host_rt,
@@ -6956,7 +7405,7 @@ mod tests {
                 Some(test_ctrl_cb),
                 None,
                 None,
-                (&h_ctrl_tx as *const _) as *mut c_void,
+                h_ctrl_tx.as_ptr(),
             );
             assert!(port > 0);
 
@@ -6971,7 +7420,7 @@ mod tests {
                     Some(test_ctrl_cb),
                     None,
                     None,
-                    (&c_ctrl_tx as *const _) as *mut c_void,
+                    c_ctrl_tx.as_ptr(),
                 ),
                 0
             );

@@ -297,6 +297,7 @@ public sealed class ServiceHostWorker : IDisposable
                     _mobileViewport.CancelDisconnectGrace();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
+                    _captureManager.RelayBudget = null;
                     _captureManager.ClientQuality = new();
                     SyncAudioPreferences();
                     RefreshIdentitySnapshot();
@@ -338,6 +339,12 @@ public sealed class ServiceHostWorker : IDisposable
                         _captureManager.LinkRttMs = rtt;
                         _hostLinkBadge = rtt > 0 ? $"{tier.GetLabel()} · {rtt}ms" : tier.GetLabel();
                     });
+                    break;
+                }
+                case "relay_budget":
+                {
+                    var budget = RelayStreamBudget.FromEvent(evt);
+                    _dispatcher.BeginInvoke(() => _captureManager.RelayBudget = budget);
                     break;
                 }
                 case "stream_quality":

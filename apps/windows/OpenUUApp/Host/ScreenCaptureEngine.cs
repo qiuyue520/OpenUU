@@ -21,6 +21,19 @@ public sealed record ClientStreamQualityConfig(
     public bool IsCustom => Mode == 0 && MaxBitrateKbps > 0;
 }
 
+// Host-local relay limits. Client preferences survive both budget changes and P2P upgrades.
+internal sealed record RelayStreamBudget(int MaxLongEdge, int MaxFps, int MaxBitrateKbps)
+{
+    public static RelayStreamBudget? FromEvent(ControlEventMessage evt)
+    {
+        uint edge = evt.MaxLongEdge ?? 0;
+        uint fps = evt.MaxFps ?? 0;
+        uint kbps = evt.MaxBitrateKbps ?? 0;
+        if (edge == 0 || fps == 0 || kbps == 0) return null;
+        return new((int)Math.Min(edge, 65534u), (int)Math.Min(fps, 60u), (int)Math.Min(kbps, 9500u));
+    }
+}
+
 public sealed unsafe class ScreenCaptureEngine : IDisposable
 {
     public delegate void EncodedFrameHandler(
@@ -51,12 +64,13 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     private int _physicalHeight;
     private volatile int _baseFps = 45;
     private volatile bool _dynamicResolutionEnabled = true;
-    private StreamNetworkTier _networkTier = StreamNetworkTier.Lan;
+    private volatile StreamNetworkTier _networkTier = StreamNetworkTier.Lan;
     private volatile uint _linkRttMs;
     private volatile ClientStreamQualityConfig _clientQuality = new();
     private volatile int _congestionLevel;
     private long _lastCongestionTickMs;
-    private long _lastCongestionKeyframeTickMs;
+    private int _relayRecoveryPending;
+    private const int RelayRecoveryCooldownMs = 3000;
     private volatile bool _streamPaused;
     private volatile bool _forceKeyframe = true;
     private volatile bool _reconfigRequested;
@@ -90,8 +104,19 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     _congestionLevel = Math.Min(_congestionLevel, 3);
                 _clientQuality = value;
                 _reconfigRequested = true;
-                _forceKeyframe = true;
+                if (_relayBudget == null) _forceKeyframe = true;
             }
+        }
+    }
+
+    internal RelayStreamBudget? RelayBudget
+    {
+        get => _relayBudget;
+        set
+        {
+            if (_networkTier != StreamNetworkTier.WanRelay || _relayBudget == value) return;
+            if (value != null) _congestionLevel = 0;
+            _relayBudget = value;
         }
     }
 
@@ -104,20 +129,12 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         }
         long now = Environment.TickCount64;
         Interlocked.Exchange(ref _lastCongestionTickMs, now);
-        if (_networkTier == StreamNetworkTier.WanRelay)
-        {
-            // Coalesce recovery IDRs on TCP relay (at most 1 per 3s) to avoid IDR storms
-            long prevKf = Interlocked.Read(ref _lastCongestionKeyframeTickMs);
-            if (now - prevKf >= 3000)
-            {
-                Interlocked.Exchange(ref _lastCongestionKeyframeTickMs, now);
-                _forceKeyframe = true;
-            }
-        }
+        // A dropped P-frame breaks the reference chain. Keep the request until we emit an IDR,
+        // even when the desktop is static and no more congestion hints arrive.
+        if (relay)
+            Interlocked.Exchange(ref _relayRecoveryPending, 1);
         else
-        {
             _forceKeyframe = true;
-        }
     }
 
     public bool DynamicResolutionEnabled
@@ -269,7 +286,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         bool dynRes,
         uint rttMs,
         int congLevel,
-        ClientStreamQualityConfig q
+        ClientStreamQualityConfig q,
+        RelayStreamBudget? budget
     )
     {
         int reportedW = Math.Max(2, ((int)MathF.Round(logW * 2.0f)) & ~1);
@@ -280,6 +298,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
         int encW = nativeW;
         int encH = nativeH;
+        float targetMaxPx = float.PositiveInfinity;
 
         if (_isFloatingPopover)
         {
@@ -318,14 +337,16 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
             if (q.MaxLongEdge > 0)
                 targetMaxPx = MathF.Min(targetMaxPx, Math.Max(640, q.MaxLongEdge));
+        }
 
-            float maxPhysEdge = MathF.Max(1f, Math.Max(nativeW, nativeH));
-            if (maxPhysEdge > targetMaxPx)
-            {
-                float scale = targetMaxPx / maxPhysEdge;
-                encW = Math.Max(64, ((int)MathF.Round(nativeW * scale)) & ~1);
-                encH = Math.Max(64, ((int)MathF.Round(nativeH * scale)) & ~1);
-            }
+        if (budget != null)
+            targetMaxPx = MathF.Min(targetMaxPx, budget.MaxLongEdge);
+        float maxPhysEdge = Math.Max(encW, encH);
+        if (maxPhysEdge > targetMaxPx)
+        {
+            float scale = targetMaxPx / maxPhysEdge;
+            encW = Math.Max(64, ((int)MathF.Round(encW * scale)) & ~1);
+            encH = Math.Max(64, ((int)MathF.Round(encH * scale)) & ~1);
         }
 
         return (encW, encH, (ushort)Math.Min(65534, reportedW), (ushort)Math.Min(65534, reportedH));
@@ -485,8 +506,26 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                 }
 
                 var tier = _networkTier;
-                uint rtt = _linkRttMs;
-                int cong = _congestionLevel;
+                bool relay = tier == StreamNetworkTier.WanRelay;
+                var budget = relay ? _relayBudget : null;
+                // With a live budget the core has already reacted to queue delay and RTT.
+                // Keep legacy adaptation available for sessions without budget feedback.
+                uint rtt = budget == null ? _linkRttMs : 0;
+                // React immediately to a worsening link. Require 15 ms of headroom before
+                // crossing each quality threshold back up, including the FPS and size thresholds.
+                if (relay && budget == null && rtt < relayRttMs)
+                    rtt += Math.Min(15u, relayRttMs - rtt);
+                relayRttMs = relay ? rtt : 0;
+
+                if (!relay) nextRelayRecoveryMs = 0;
+                bool coolingDown = frameStartMs < nextRelayRecoveryMs;
+                bool recoveryDue = !coolingDown && Volatile.Read(ref _relayRecoveryPending) != 0;
+                int cong = budget == null ? _congestionLevel : 0;
+                // A reconfiguration emits its own IDR. Coalesce repeated congestion steps
+                // with the pending recovery instead of bypassing the cooldown on every hint.
+                if (coolingDown)
+                    cong = Math.Min(cong, appliedCongestion);
+                appliedCongestion = cong;
                 var q = _clientQuality;
                 int effFps = EffectiveFps(_baseFps, cong, q);
                 var dims = ComputeDimensions(snapLogW, snapLogH, snapPhysW, snapPhysH, tier, _dynamicResolutionEnabled, rtt, cong, q);
@@ -561,7 +600,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     sentFramesAfterStart = 0;
                 }
 
-                bool wantForceIdr = _forceKeyframe;
+                bool wantForceIdr = _forceKeyframe || recoveryDue;
                 if (wantForceIdr)
                     sentFramesAfterStart = 0;
                 int capRc;
@@ -643,6 +682,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     if (wantForceIdr)
                     {
                         _forceKeyframe = false;
+                        if (recoveryDue && relay)
+                            nextRelayRecoveryMs = frameStartMs + RelayRecoveryCooldownMs;
                         OpenUUNativeMethods.openuu_encoder_force_keyframe(encoder);
                     }
 
@@ -675,6 +716,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     }
                     else if (encodedBytes > 0)
                     {
+                        if (isKey != 0 && Interlocked.Exchange(ref _relayRecoveryPending, 0) != 0 && relay)
+                            nextRelayRecoveryMs = frameStartMs + RelayRecoveryCooldownMs;
                         if (isSameContent)
                         {
                             needsIdleRefine = false;

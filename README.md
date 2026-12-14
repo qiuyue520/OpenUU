@@ -32,7 +32,12 @@
   <a href="#build-from-source">Build</a>
 </p>
 
-<br />
+> [!IMPORTANT]
+> **Official Channels & Anti-Fraud Notice ([#66](https://github.com/onekb/OpenUU/issues/66))**
+> - **Open-Source Repository**: [https://github.com/onekb/OpenUU](https://github.com/onekb/OpenUU) · **Official Website**: [https://openuu.1kb.ren/](https://openuu.1kb.ren/)
+> - **Contact & Support**: Only via [GitHub Issues](https://github.com/onekb/OpenUU/issues)
+> - **Official Community Groups**: Only available via the **Community / Join Group Chat** entry inside the desktop client downloaded from the official website (the only authentic official group and group owner).
+> - **App Store Scam Warning**: OpenUU has **NEVER** been published on the Apple App Store. Beware of impersonation and scams — apart from the official channels above, no third-party listings, accounts, or groups have any affiliation with this project.
 
 <p align="center">
   <img src="./docs/images/single-window-en.png" alt="OpenUU Single-App Window Mode: remote apps from other machines sitting next to local windows" width="100%" />
@@ -132,6 +137,10 @@ The macOS, Windows and Linux apps are both controller and host, and ship in 10 l
    - **Same LAN**: pick the discovered device and enter its access password.
    - **Over the internet**: enter the host's 9-digit device code and password, or paste its `openuu://` connection ticket.
 3. **Open a single app window or the full desktop.** Trusted devices reconnect without asking for the password again.
+
+**Automatic STUN selection.** The native core probes five providers in parallel on the same UDP socket. The first valid public mapping wins. A second reply helps check NAT behavior. The browser tests WebRTC candidates while connecting and prefers the two fastest responding providers. It keeps the result in memory for up to three minutes and discards it on network changes. If the checks are still running, the browser can start ICE with the full pool. The existing relay stays available during negotiation.
+
+**Adaptive relay quality.** The receiver estimates available bandwidth from incoming video frames. The host combines this feedback with round-trip latency and queue pressure to adjust resolution, frame rate and bitrate. Active windows share the budget, subject to encoder minimums. User limits still apply, and switching back to a direct connection clears the relay limits. With older receivers the host steps through quality levels based on video demand, queue pressure and latency.
 
 If a connection is slow or stuck on the relay, open **Link Check** in the desktop app for a diagnosis.
 
@@ -344,6 +353,30 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 # Preview locally: python3 -m http.server 8080 -d deploy/cloudflare-worker/public
 ```
 
+### Local relay test
+
+```bash
+cargo run --release --manifest-path tools/relay-bench/Cargo.toml -- 5000 16 72
+cargo run --release --manifest-path tools/relay-bench/Cargo.toml -- 5000 24 72 2000 adaptive
+cargo run --release --manifest-path tools/relay-bench/Cargo.toml -- 5000 24 72 2000 legacy
+```
+
+This starts a local Iroh relay with direct paths disabled. The first three arguments set each peer's upload limit in kbit/s, duration in seconds and added round-trip delay in milliseconds. The fourth changes the limit for the middle third of the run. The last two commands simulate 5 → 2 → 5 Mbps. Only the proxy knows the bandwidth schedule. The default `adaptive` mode polls the host controller. The `legacy` mode models the previous hint-driven encoder on the same transport.
+
+Compare received frame latency, frame rate, longest gap, missing frames, broken reference chains and final quality together. The synthetic video source charges a keyframe scaled to each new resolution. Timing runs from submission to receipt and excludes capture, encoding, decoding and display.
+
+### Local P2P tests
+
+```bash
+cargo test -p openuu-core --lib -- wan:: webrtc
+cargo test --release --manifest-path tools/relay-bench/Cargo.toml --test direct_upgrade
+node --test deploy/cloudflare-worker/test/browser-stun.test.mjs
+```
+
+The first command checks STUN response validation, dual-stack address selection and WebRTC fallback. The second connects two loopback peers through a local relay, waits for a direct path, then verifies control and video after shutting down the relay. The third checks browser selection, caching and signaling using simulated ICE events. These checks do not measure success rates across real routers.
+
+To check public STUN reachability on the current network, run `cargo test -p openuu-core --lib public_stun_health -- --ignored --nocapture`. This optional test contacts the configured providers over UDP. It prints per-provider status, time including DNS, and the winner of a separate parallel check, without displaying your mapped address. A timeout describes only the tested path.
+
 ### Repository Layout
 - `crates/openuu-core`: cross-platform Rust core (multi-path racing transport, TLS 1.3 + Ed25519 auth, pure-Rust `str0m` WebRTC P2P host upgrade)
 - `crates/openuu-linux`: native Linux (X11 & Wayland) GTK4 + GStreamer client and host (`XComposite`, `xdg-desktop-portal`, PipeWire, plus `apps/linux/gnome-extension` for GNOME Wayland single-window mode)
@@ -379,8 +412,9 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 ## Community & Announcements
 
+- **Official Channels Only**: Repository ([github.com/onekb/OpenUU](https://github.com/onekb/OpenUU)), Website ([openuu.1kb.ren](https://openuu.1kb.ren/)), and Contact ([GitHub Issues](https://github.com/onekb/OpenUU/issues) only). OpenUU has **never** been listed on the Apple App Store — beware of fake apps and scams. Aside from official channels, all other platforms, accounts, or groups are unrelated to this project.
 - **In-App Announcements**: Starting with `v0.10.0`, the macOS and Windows desktop apps support built-in official Markdown announcements for release highlights, service notices, and tips.
-- **Join the User Group**: To keep QR codes out of the repository, please open the OpenUU desktop app (macOS / Windows) and click the **Community / Join Group** button in the **bottom-left corner** of the sidebar to get the latest WeChat / WhatsApp group entry.
+- **Join the Official Group**: To verify authenticity and keep QR codes out of the repository, download the desktop client from [openuu.1kb.ren](https://openuu.1kb.ren/) and click the **Community / Join Group** button in the **bottom-left corner** of the sidebar — only the group and group owner obtained there are official.
 
 ---
 

@@ -32,7 +32,12 @@
   <a href="#从源码构建">源码构建</a>
 </p>
 
-<br />
+> [!IMPORTANT]
+> **官方渠道与防骗声明（[#66](https://github.com/onekb/OpenUU/issues/66)）**
+> - **开源仓库**：[https://github.com/onekb/OpenUU](https://github.com/onekb/OpenUU) · **官方网站**：[https://openuu.1kb.ren/](https://openuu.1kb.ren/)
+> - **唯一联络方式**：仅支持 [GitHub Issues](https://github.com/onekb/OpenUU/issues)
+> - **官方交流群**：群组信息仅可在从官网下载的桌面客户端内的 **「加入群聊」** 入口获取，这才是正确的官方群与群主。
+> - **防骗提醒**：本项目**从未在苹果 Apple App Store 上架过**，谨防上当受骗。除上述官方渠道外，其他任何应用、网站、账号及群组与本项目皆无关系。
 
 <p align="center">
   <img src="./docs/images/single-window-zh.png" alt="OpenUU 窗口独立远程：其他电脑上的软件与本地窗口并排摆在同一块屏幕上" width="100%" />
@@ -132,6 +137,10 @@ macOS、Windows 与 Linux 桌面端同时包含控制端与被控端，内置 10
    - **同一局域网**：选择自动发现的设备，输入访问密码。
    - **跨公网**：输入被控端显示的 9 位设备码和访问密码，或粘贴 `openuu://` 连接串。
 3. **打开单个软件窗口或整屏桌面。** 已信任的设备再次连接时无需输入密码。
+
+**STUN 自动选优。** 原生核心在同一个 UDP 端口并发探测五家服务，优先使用最先返回的有效公网映射，并用第二份应答辅助判断 NAT 类型。网页在连接期间并行测量 WebRTC 候选，优先选两家最快响应的服务，结果只保存在内存中，最长三分钟，换网后清除。若探测尚未完成，网页可先用完整候选列表开始协商。协商期间仍可使用中继。
+
+**中继画质自适应。** 接收端根据视频帧实际到达的速度估算可用带宽，被控端结合往返延迟和发送队列调整分辨率、帧率与码率。多窗口共享带宽，每路受编码器最低码率限制。用户设置仍是上限，恢复直连后会解除中继限制。旧版接收端没有视频速率反馈时，被控端会根据发送需求、排队和延迟逐档调整。
 
 如果连接卡顿或一直走中继，可以在桌面端打开 **「链路检测」** 查看原因。
 
@@ -344,6 +353,30 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 # 本地预览：python3 -m http.server 8080 -d deploy/cloudflare-worker/public
 ```
 
+### 本地中继测试
+
+```bash
+cargo run --release --manifest-path tools/relay-bench/Cargo.toml -- 5000 16 72
+cargo run --release --manifest-path tools/relay-bench/Cargo.toml -- 5000 24 72 2000 adaptive
+cargo run --release --manifest-path tools/relay-bench/Cargo.toml -- 5000 24 72 2000 legacy
+```
+
+测试在本机启动 Iroh 中继并禁用直连。前三个参数依次为每端上行带宽（kbit/s）、时长（秒）和附加往返延迟（毫秒）。第四个参数只改变中间三分之一时段的带宽，后两条命令模拟 5 → 2 → 5 Mbps。仅限速代理知道带宽设置。默认的 `adaptive` 使用被控端的自适应策略，`legacy` 在相同传输层上模拟此前按拥塞通知退让的编码策略。
+
+请同时比较已收帧延迟、收帧率、最长间隔、缺帧、参考帧断链和最终画质。测试使用合成视频负载，分辨率变化时会发送对应大小的关键帧。计时从视频帧提交到接收，不含采集、编解码和显示耗时。
+
+### 本地 P2P 测试
+
+```bash
+cargo test -p openuu-core --lib -- wan:: webrtc
+cargo test --release --manifest-path tools/relay-bench/Cargo.toml --test direct_upgrade
+node --test deploy/cloudflare-worker/test/browser-stun.test.mjs
+```
+
+第一条命令检查 STUN 回包校验、双栈地址选择和 WebRTC 回退。第二条命令让两个回环端点经本地中继建连，等到切换为直连后关闭中继，验证原会话还能传输控制消息和视频。第三条命令模拟 ICE 事件，检查浏览器选优、缓存和信令顺序。这些检查无法衡量真实路由器之间的打洞成功率。
+
+需要检查当前网络的公网 STUN 可用性时，可运行 `cargo test -p openuu-core --lib public_stun_health -- --ignored --nocapture`。这项可选测试向配置的服务商发送 UDP 请求，逐个输出状态和包含 DNS 的耗时，再单独并发探测并显示优胜节点，不显示本机公网映射地址。超时只说明当前路径未获得有效响应。
+
 ### 仓库结构
 - `crates/openuu-core`：Rust 跨平台核心（多路竞速传输、TLS 1.3 + Ed25519 鉴权、纯 Rust `str0m` WebRTC P2P 被控端直连升级）
 - `crates/openuu-linux`：Linux（X11 & Wayland）原生 GTK4 + GStreamer 控制端与被控端（`XComposite`、`xdg-desktop-portal`、PipeWire，以及 `apps/linux/gnome-extension` GNOME Wayland 单窗扩展）
@@ -379,8 +412,9 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 ## 交流群与官方公告
 
+- **官方渠道与防骗声明**：官方开源地址为 [github.com/onekb/OpenUU](https://github.com/onekb/OpenUU)，唯一官网为 [openuu.1kb.ren](https://openuu.1kb.ren/)，联络方式仅支持 [GitHub Issues](https://github.com/onekb/OpenUU/issues)。本项目**从未在苹果 App Store 上架过**，谨防上当受骗；除官方渠道外，其他与本项目皆无关系。
 - **应用内公告**：自 `v0.10.0` 起，macOS 与 Windows 桌面端支持应用内官方 Markdown 公告，及时同步版本动态、服务通知与使用技巧。
-- **加入交流群**：本 README 不直接放置二维码；如需加入微信 / WhatsApp 交流群，请打开 OpenUU 桌面端（macOS / Windows），直接点击**界面左下角的「交流群 / 加入群聊」入口**即可获取最新入群方式。
+- **加入交流群**：本 README 不直接放置二维码；请前往 [官网](https://openuu.1kb.ren/) 下载桌面客户端（macOS / Windows），通过客户端界面左下角的 **「加入群聊」** 入口获取群组信息，这才是正确的官方群与群主。
 
 ---
 

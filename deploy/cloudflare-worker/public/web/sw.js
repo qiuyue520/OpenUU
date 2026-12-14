@@ -10,10 +10,11 @@ const PRECACHE_URLS = [
   "./i18n.js",
   "./keymap.js",
   "./media.js",
+  "./stun.js",
   "./transport.js",
   "./app.js",
   "./manifest.webmanifest",
-];
+].map((path) => /\.(js|css|webmanifest)$/.test(path) ? `${path}?v=${ASSET_VERSION}` : path);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

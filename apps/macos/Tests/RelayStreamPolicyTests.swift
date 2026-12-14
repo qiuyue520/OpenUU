@@ -1,0 +1,202 @@
+// Run from apps/macos on a Mac. No screen permission or Rust library is needed.
+// swiftc -swift-version 6 Sources/OpenUUApp/Host/ScreenCaptureEngine.swift \
+//   Sources/OpenUUApp/Shared/{OpenUULogger,Localization}.swift Sources/OpenUUApp/Shared/L10n/*.swift \
+//   Tests/RelayStreamPolicyTests.swift -o /tmp/openuu-relay-tests && /tmp/openuu-relay-tests
+// Optional local VT property roundtrip: /tmp/openuu-relay-tests --video-toolbox
+
+import Foundation
+import VideoToolbox
+
+@main
+enum RelayStreamPolicyTests {
+    static func checkBudget() {
+        let engine = ScreenCaptureEngine()
+        let desktop = CGSize(width: 1920, height: 1080)
+        func settings() -> (Int, Int, Int, Int) {
+            let (w, h) = engine.effectiveEncodeDimensions(for: desktop)
+            let fps = engine.effectiveTargetFPS(baseFPS: 60)
+            let bps = engine.computeTargetBitrate(width: Int32(w), height: Int32(h), fps: fps)
+            return (w, h, fps, bps)
+        }
+
+        engine.networkTier = .wanRelay
+        engine.linkRTTMs = 300
+        engine.relayBudget = RelayStreamBudget(maxLongEdge: 1600, maxFPS: 25, maxBitrateKbps: 2000)
+        precondition(settings() == (1600, 900, 25, 2_000_000))
+        engine.relayBudget = RelayStreamBudget(maxLongEdge: 1600, maxFPS: 25, maxBitrateKbps: 3200)
+        precondition(settings() == (1600, 900, 25, 3_200_000))
+
+        // A sharp drop over a cellular relay must override every user preset,
+        // including manual quality and a disabled dynamic-resolution option.
+        engine.relayBudget = RelayStreamBudget(maxLongEdge: 480, maxFPS: 6, maxBitrateKbps: 100)
+        for dynamic in [true, false] {
+            engine.dynamicResolutionEnabled = dynamic
+            for mode in StreamQualityMode.allCases {
+                engine.clientQuality = ClientStreamQualityConfig(mode: mode)
+                precondition(settings() == (480, 270, 6, 100_000))
+                let portrait = engine.effectiveEncodeDimensions(for: CGSize(width: 1080, height: 1920))
+                precondition(portrait == (270, 480))
+            }
+        }
+        engine.dynamicResolutionEnabled = false
+        engine.relayBudget = RelayStreamBudget(maxLongEdge: 960, maxFPS: 15, maxBitrateKbps: 500)
+        for mode in StreamQualityMode.allCases {
+            engine.clientQuality = ClientStreamQualityConfig(mode: mode)
+            let (w, h, fps, bps) = settings()
+            precondition(w == 960 && h == 540 && fps == 15 && bps <= 500_000)
+        }
+        engine.clientQuality = ClientStreamQualityConfig(mode: .high, maxLongEdge: 480, maxFPS: 6, maxBitrateKbps: 100)
+        precondition(settings() == (480, 270, 6, 100_000))
+        engine.clientQuality = ClientStreamQualityConfig(mode: .high, maxLongEdge: 800, maxFPS: 18, maxBitrateKbps: 420)
+        precondition(settings() == (800, 450, 15, 420_000))
+        engine.relayBudget = RelayStreamBudget(maxLongEdge: 0, maxFPS: 0, maxBitrateKbps: 0)
+        precondition(engine.relayBudget == nil && settings() == (800, 450, 18, 420_000))
+
+        engine.clientQuality = .default
+        engine.dynamicResolutionEnabled = true
+        engine.linkRTTMs = 20
+        engine.relayBudget = RelayStreamBudget(maxLongEdge: 960, maxFPS: 15, maxBitrateKbps: 500)
+        engine.networkTier = .wanDirect
+        precondition(settings() == (2560, 1440, 45, 5_281_250))
+        engine.networkTier = .lan
+        precondition(settings() == (3200, 1800, 60, 16_000_000))
+    }
+
+    static func checkRecovery() {
+        let generation = HostCaptureGeneration()
+        let first = generation.advance()
+        var delivered = [Int]()
+        func emit(_ generationID: UInt64, _ frame: Int) {
+            generation.sendIfCurrent(generationID) { delivered.append(frame) }
+        }
+        emit(first, 1)
+        let second = generation.advance() // replacement without a disconnect
+        emit(first, 2) // delayed callback from the old encoder
+        emit(second, 3)
+        generation.advance() // disconnect
+        emit(second, 4)
+        precondition(delivered == [1, 3])
+
+        var recovery = RelayKeyframePolicy()
+        precondition(recovery.wait(at: 0, rttMs: 300) == 0)
+        recovery.submitted(at: 1)
+        precondition(recovery.wait(at: 1.25, rttMs: 300) == 0.25)
+        precondition(recovery.wait(at: 1.5, rttMs: 300) == 0)
+        precondition(recovery.wait(at: 1, rttMs: 2_000) <= 0.9)
+        precondition(recovery.wait(at: 2, rttMs: 2_000) == 0)
+
+        var policy = RelayResizePolicy()
+        let low = RelayStreamBudget(maxLongEdge: 480, maxFPS: 6, maxBitrateKbps: 100)!
+        let mid = RelayStreamBudget(maxLongEdge: 960, maxFPS: 15, maxBitrateKbps: 500)!
+        let high = RelayStreamBudget(maxLongEdge: 1600, maxFPS: 25, maxBitrateKbps: 3200)!
+        precondition(policy.apply(mid, previous: nil) == mid)
+        precondition(policy.apply(low, previous: mid) == low)
+        let interim = policy.apply(mid, previous: low)
+        precondition(interim == RelayStreamBudget(maxLongEdge: 480, maxFPS: 15, maxBitrateKbps: 500))
+        precondition(policy.apply(high, previous: interim)?.maxLongEdge == 480)
+        precondition(policy.finish() == high && policy.pending == nil)
+        precondition(policy.apply(high, previous: low)?.maxLongEdge == 480)
+        precondition(policy.apply(low, previous: low) == low && policy.finish() == nil)
+        _ = policy.apply(high, previous: mid)
+        precondition(policy.apply(nil, previous: mid) == nil && policy.finish() == nil)
+    }
+
+    // Optional check against the local encoder. No screen or window data.
+    static func checkVideoToolbox() {
+        let engine = ScreenCaptureEngine()
+        engine.networkTier = .wanRelay
+        let weak = RelayStreamBudget(maxLongEdge: 480, maxFPS: 6, maxBitrateKbps: 100)!
+        let fast = RelayStreamBudget(maxLongEdge: 960, maxFPS: 15, maxBitrateKbps: 500)!
+        var tested = 0
+        for codec in [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC] {
+            var encoder: VTCompressionSession?
+            let status = VTCompressionSessionCreate(
+                allocator: nil, width: 480, height: 270, codecType: codec,
+                encoderSpecification: nil, imageBufferAttributes: nil,
+                compressedDataAllocator: nil, outputCallback: nil,
+                refcon: nil, compressionSessionOut: &encoder
+            )
+            guard status == noErr, let encoder else {
+                print("VideoToolbox unavailable for codec=\(codec), status=\(status)")
+                continue
+            }
+            defer { VTCompressionSessionInvalidate(encoder) }
+            func get(_ property: CFString) -> CFTypeRef? {
+                var value: Unmanaged<CFTypeRef>?
+                let result = withUnsafeMutablePointer(to: &value) { pointer in
+                    VTSessionCopyProperty(encoder, key: property, allocator: nil, valueOut: pointer)
+                }
+                precondition(result == noErr)
+                return value?.takeRetainedValue()
+            }
+            for budget in [fast, weak, fast, weak] {
+                engine.relayBudget = budget
+                engine.applyDynamicBitrateProperties(session: encoder, width: 480, height: 270, fps: budget.maxFPS)
+                precondition(get(kVTCompressionPropertyKey_ExpectedFrameRate) as? Int == budget.maxFPS)
+                precondition(get(kVTCompressionPropertyKey_AverageBitRate) as? Int == budget.maxBitrateKbps * 1000)
+                let limits = get(kVTCompressionPropertyKey_DataRateLimits) as? [Int]
+                precondition(limits == [budget.maxBitrateKbps * 125, 1])
+            }
+            tested += 1
+            let label = codec == kCMVideoCodecType_H264 ? "H.264" : "HEVC"
+            print("VideoToolbox \(label) accepted 480x270 6fps 100kbps and live bitrate changes")
+        }
+        if tested == 0 { exit(1) }
+    }
+
+    static func main() {
+        if CommandLine.arguments.contains("--video-toolbox") { checkVideoToolbox() }
+        checkBudget()
+        checkRecovery()
+        // Every RTT boundary must produce a change, even if only one limit moves.
+        for ms: UInt32 in 0...400 {
+            let profile = RelayRTTProfile.resolve(ms)
+            precondition(profile.maxLongEdge == (ms >= 260 ? 1280 : ms >= 160 ? 1600 : 1920))
+            precondition(profile.maxFPS == (ms >= 250 ? 18 : ms >= 160 ? 22 : ms >= 110 ? 26 : 30))
+            precondition(profile.maxAutoBitrate == (
+                ms >= 260 ? 1_200_000 : ms >= 180 ? 2_500_000 : ms >= 120 ? 5_000_000 : 9_500_000
+            ))
+        }
+
+        let initial = RelayRTTProfile.resolve(150)
+        let severe = RelayRTTProfile.resolve(300, previous: initial)
+        precondition(severe.maxLongEdge == 1280 && severe.maxFPS == 18 && severe.maxAutoBitrate == 1_200_000)
+        precondition(RelayRTTProfile.resolve(251, previous: severe) == severe)
+        precondition(RelayRTTProfile.resolve(230, previous: severe) == RelayRTTProfile.resolve(230))
+        let resized = RelayRTTProfile.resolve(161, previous: initial)
+        precondition(resized.maxLongEdge == 1600)
+        precondition(RelayRTTProfile.resolve(151, previous: resized) == resized)
+        precondition(RelayRTTProfile.resolve(145, previous: resized) == initial)
+
+        var relay = CaptureRateControl(isRelay: true)
+        precondition(relay.ramp?.rawValue == 2_000_000 && relay.nextDelayMs == 1_500)
+        relay.advance()
+        precondition(relay.ramp?.rawValue == 5_000_000 && relay.nextDelayMs == 2_000)
+        relay.recordCongestion()
+        precondition(relay.level == 1 && relay.ramp == .initial && relay.nextDelayMs == 10_000)
+        for _ in 0..<4 { relay.recordCongestion() }
+        precondition(relay.level == 3)
+        for target in [2, 1, 0] {
+            precondition(relay.nextDelayMs == 10_000)
+            relay.advance()
+            precondition(relay.level == target && relay.ramp == .initial)
+        }
+        precondition(relay.nextDelayMs == 1_500)
+        relay.advance()
+        precondition(relay.nextDelayMs == 2_000 && relay.ramp == .intermediate)
+        relay.advance()
+        precondition(relay.ramp == nil && relay.nextDelayMs == nil)
+        relay.recordCongestion()
+        relay.advance()
+        precondition(relay.level == 0 && relay.nextDelayMs == nil)
+
+        var direct = CaptureRateControl(isRelay: false)
+        precondition(direct.ramp == nil && direct.nextDelayMs == nil)
+        for _ in 0..<3 { direct.recordCongestion() }
+        precondition(direct.level == 2 && direct.nextDelayMs == 8_000)
+        direct.advance()
+        direct.advance()
+        precondition(direct.level == 0 && direct.nextDelayMs == nil)
+        print("macOS relay stream policy tests passed")
+    }
+}

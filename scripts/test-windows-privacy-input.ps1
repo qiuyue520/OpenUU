@@ -86,7 +86,8 @@ internal static class Program {
         Check(Callback(native, id, new IntPtr(0x100), key, 0) == (IntPtr)1, $"Physical hook {id} was not suppressed");
     }
     private static void Injected(FakeNative native, int id, uint key = 0) {
-        Check(Callback(native, id, new IntPtr(0x100), key, 0x10) == new IntPtr(0x1234), $"Injected hook {id} was blocked");
+        uint flags = id == 13 ? 0x10u : 0x01u;
+        Check(Callback(native, id, new IntPtr(0x100), key, flags) == new IntPtr(0x1234), $"Injected hook {id} was blocked");
     }
     private static void Down(FakeNative native, uint key) {
         native.Down.Add((int)key);
@@ -111,7 +112,10 @@ internal static class Program {
         guard2.Start(Exit, _ => failures++);
         guard2.Start(() => throw new Exception("Duplicate callback"), _ => { });
         Check(api.Installs == 2 && api.Hooks.Count == 2, "Start is not idempotent");
-        foreach (int id in new[] { 13, 14 }) { Physical(api, id); Injected(api, id); }
+        foreach (int id in new[] { 13, 14 }) { Physical(api, id); }
+        Injected(api, 13);
+        Check(Callback(api, 14, new IntPtr(0x200), 0, 0x01) == new IntPtr(0x1234), "Injected remote mouse was blocked");
+        Check(Callback(api, 14, new IntPtr(0x200), 0, 0x10) == (IntPtr)1, "Keyboard injection flag incorrectly bypassed the mouse hook");
         Check(api.CallsNext == 2, "Injected input did not pass through both hooks");
         Check(Callback(api, 13, IntPtr.Zero, 0, 0, -1) == new IntPtr(0x1234), "Negative code was swallowed");
         Check(Callback(api, 14, IntPtr.Zero, 0, 0, -1) == new IntPtr(0x1234), "Negative mouse code was swallowed");
@@ -122,7 +126,7 @@ internal static class Program {
         Check(api.Hooks.Count == 0 && !guard2.IsEnabled, "Emergency exit retained hooks");
         guard2.Start(Exit, _ => failures++);
         Physical(api, 14);
-        Injected(api, 14);
+        Check(Callback(api, 14, new IntPtr(0x200), 0, 0x01) == new IntPtr(0x1234), "Injected mouse was blocked after restart");
         Up(api, 0x7B);
         Check(!guard2.HasEmergencyKeyDown, "F12 release was not consumed");
         Down(api, 0x11); Down(api, 0x12); Down(api, 0x10); Down(api, 0x7B);

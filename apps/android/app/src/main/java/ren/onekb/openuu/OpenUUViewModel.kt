@@ -2575,6 +2575,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         }
                         selectRemoteWindow(fullDesktopItem.windowId)
                         _proactiveTabRevealTick.value = _proactiveTabRevealTick.value + 1L
+                        return@launch
                     } else if (hadPrior && newlyOpened.isNotEmpty()) {
                         userPausedAtLauncher = false
                         val targetNew = newlyOpened.last()

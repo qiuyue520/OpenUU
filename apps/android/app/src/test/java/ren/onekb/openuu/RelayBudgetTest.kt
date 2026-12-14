@@ -13,7 +13,7 @@ class RelayBudgetTest {
     @Test
     fun relayLimitsManualQualityWithoutChangingTheOriginal() {
         assertEquals(ResolvedStreamQuality(1, 1600, 25, 3200, false), medium.limit("wan_relay", high))
-        assertEquals(ResolvedStreamQuality(1, 2560, 60, 8500, false), high)
+        assertEquals(ResolvedStreamQuality(1, 2560, 60, 8000, false), high)
         assertEquals(high, medium.limit("wan_direct", high))
         assertEquals(high, medium.limit("lan", high))
         assertEquals(high, ControlEvent.RelayBudget(0, 0, 0).limit("wan_relay", high))
@@ -21,8 +21,8 @@ class RelayBudgetTest {
 
     @Test
     fun respectsLowerClientLimitsAndAllowsFifteenFps() {
-        val low = StreamQualityPreset.LOW.resolveForLink("wan_relay", 60)
-        assertEquals(low, medium.limit("wan_relay", low))
+        val low = StreamQualityPreset.LOW.resolveForLink("wan_relay", 60, maxFps = 30)
+        assertEquals(low.copy(maxFps = 25), medium.limit("wan_relay", low))
         val weak = ControlEvent.RelayBudget(960, 15, 500)
         assertEquals(ResolvedStreamQuality(4, 960, 15, 500, true), weak.limit("relay", low))
         val client = low.copy(maxBitrateKbps = 450)

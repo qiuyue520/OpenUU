@@ -14,6 +14,7 @@ internal sealed class LocalInputGuard : IDisposable
     private const int WmKeydown = 0x0100;
     private const int WmSyskeydown = 0x0104;
     private const uint LlkhfInjected = 0x00000010;
+    private const uint LlmhfInjected = 0x00000001;
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
     private const int VkShift = 0x10;
@@ -130,7 +131,8 @@ internal sealed class LocalInputGuard : IDisposable
     {
         if (code < 0 || !_enabled) return Native.CallNextHookEx(_mouseHook, code, wParam, lParam);
         var data = Marshal.PtrToStructure<NativeMethods.Msllhookstruct>(lParam);
-        if ((data.Flags & LlkhfInjected) != 0)
+        // LLMHF_INJECTED is 0x01. It differs from LLKHF_INJECTED (0x10).
+        if ((data.Flags & LlmhfInjected) != 0)
             return Native.CallNextHookEx(_mouseHook, code, wParam, lParam);
         // Suppress movement as well as buttons and wheel, not merely hit testing.
         return (IntPtr)1;
@@ -173,13 +175,13 @@ internal sealed class LocalInputGuard : IDisposable
                 CallNextHookExNative(hook, code, wParam, lParam);
             public short GetAsyncKeyState(int virtualKey) => GetAsyncKeyStateNative(virtualKey);
 
-            [DllImport("user32.dll", SetLastError = true)]
+            [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
             private static extern IntPtr SetWindowsHookExNative(int idHook, HookProc callback, IntPtr module, uint threadId);
-            [DllImport("user32.dll", SetLastError = true)]
+            [DllImport("user32.dll", EntryPoint = "UnhookWindowsHookEx", SetLastError = true)]
             private static extern bool UnhookWindowsHookExNative(IntPtr hook);
-            [DllImport("user32.dll")]
+            [DllImport("user32.dll", EntryPoint = "CallNextHookEx")]
             private static extern IntPtr CallNextHookExNative(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
-            [DllImport("user32.dll")]
+            [DllImport("user32.dll", EntryPoint = "GetAsyncKeyState")]
             private static extern short GetAsyncKeyStateNative(int virtualKey);
         }
 

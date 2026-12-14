@@ -67,6 +67,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     private volatile StreamNetworkTier _networkTier = StreamNetworkTier.Lan;
     private volatile uint _linkRttMs;
     private volatile ClientStreamQualityConfig _clientQuality = new();
+    private volatile RelayStreamBudget? _relayBudget;
     private volatile int _congestionLevel;
     private long _lastCongestionTickMs;
     private int _relayRecoveryPending;
@@ -122,8 +123,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
     public void HandleCongestion()
     {
+        bool relay = _networkTier == StreamNetworkTier.WanRelay;
         int maxLevel = _clientQuality.IsCustom ? 9 : 3;
-        if (!_isFloatingPopover && _congestionLevel < maxLevel)
+        if (_relayBudget == null && !_isFloatingPopover && _congestionLevel < maxLevel)
         {
             _congestionLevel = Math.Min(maxLevel, _congestionLevel + 1);
         }
@@ -155,7 +157,12 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         get => _networkTier;
         set
         {
-            _networkTier = value;
+            if (_networkTier != value)
+            {
+                _networkTier = value;
+                if (value != StreamNetworkTier.WanRelay) _relayBudget = null;
+                _reconfigRequested = true;
+            }
         }
     }
 
@@ -314,7 +321,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             // Only Auto chooses a starting resolution from the connection.
             // Explicit quality uses the same dimensions on LAN, direct WAN and relay.
             float nativeLongEdge = MathF.Max(nativeW, nativeH);
-            float targetMaxPx = q.Mode switch
+            targetMaxPx = q.Mode switch
             {
                 0 when q.IsCustom => nativeLongEdge,
                 1 => 2560f,
@@ -413,6 +420,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         int activeFps = 30;
         int activeTargetBps = 0;
         int deviceLimitBps = int.MaxValue;
+        uint relayRttMs = 0;
+        long nextRelayRecoveryMs = 0;
+        int appliedCongestion = 0;
         ushort reportedW = 0;
         ushort reportedH = 0;
 
@@ -508,27 +518,32 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                 var tier = _networkTier;
                 bool relay = tier == StreamNetworkTier.WanRelay;
                 var budget = relay ? _relayBudget : null;
+                var q = _clientQuality;
+                // Relay feedback controls automatic quality. Explicit client limits
+                // remain preferences; congestion can still lower them temporarily.
+                bool applyBudget = budget != null && q.Mode == 0 && !q.IsCustom;
                 // With a live budget the core has already reacted to queue delay and RTT.
                 // Keep legacy adaptation available for sessions without budget feedback.
-                uint rtt = budget == null ? _linkRttMs : 0;
+                uint rtt = applyBudget ? 0 : _linkRttMs;
                 // React immediately to a worsening link. Require 15 ms of headroom before
                 // crossing each quality threshold back up, including the FPS and size thresholds.
-                if (relay && budget == null && rtt < relayRttMs)
+                if (relay && !applyBudget && rtt < relayRttMs)
                     rtt += Math.Min(15u, relayRttMs - rtt);
                 relayRttMs = relay ? rtt : 0;
 
                 if (!relay) nextRelayRecoveryMs = 0;
                 bool coolingDown = frameStartMs < nextRelayRecoveryMs;
                 bool recoveryDue = !coolingDown && Volatile.Read(ref _relayRecoveryPending) != 0;
-                int cong = budget == null ? _congestionLevel : 0;
+                int cong = applyBudget ? 0 : _congestionLevel;
                 // A reconfiguration emits its own IDR. Coalesce repeated congestion steps
                 // with the pending recovery instead of bypassing the cooldown on every hint.
                 if (coolingDown)
                     cong = Math.Min(cong, appliedCongestion);
                 appliedCongestion = cong;
-                var q = _clientQuality;
                 int effFps = EffectiveFps(_baseFps, cong, q);
-                var dims = ComputeDimensions(snapLogW, snapLogH, snapPhysW, snapPhysH, tier, _dynamicResolutionEnabled, rtt, cong, q);
+                if (applyBudget) effFps = Math.Min(effFps, budget!.MaxFps);
+                var dims = ComputeDimensions(snapLogW, snapLogH, snapPhysW, snapPhysH,
+                    tier, _dynamicResolutionEnabled, rtt, cong, q, applyBudget ? budget : null);
 
                 bool rebuild = encoder == IntPtr.Zero || _reconfigRequested ||
                     dims.EncW != activeEncW || dims.EncH != activeEncH || effFps != activeFps;
@@ -538,6 +553,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                 int targetBps = q.IsCustom
                     ? CustomBitrate(requestedBps, deviceLimitBps, cong)
                     : Math.Min(deviceLimitBps, ComputeBitrate(dims.EncW, dims.EncH, effFps, cong, q));
+                if (applyBudget)
+                    targetBps = Math.Min(targetBps, budget!.MaxBitrateKbps * 1000);
                 if (!rebuild && activeTargetBps != targetBps)
                 {
                     // Congestion changes usually only require a rate update.

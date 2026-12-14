@@ -78,15 +78,58 @@ class RemoteMousePadTest {
     fun repeatedClicksProduceDoubleClicksAndRightClicks() {
         var now = 1_000L
         val local = MousePadInput(center, {}, { _, type, button, count -> events.add(listOf(type, button, count)) },
-            { _, _, _, _, _ -> }, { now })
+        { _, _, _, _, _ -> })
         local.click(0, now)
         now += 120
         local.click(0, now)
         assertEquals(listOf(listOf(1, 0, 1), listOf(2, 0, 1),
             listOf(1, 0, 2), listOf(2, 0, 2)), events.filter { it.first() != 0 })
         local.click(1, now + 1)
-        assertEquals(listOf(1, 1, 1), events.takeLast(3).first())
+        assertEquals(listOf(listOf(0, 1, 0), listOf(1, 1, 1), listOf(2, 1, 1)), events.takeLast(3))
         assertEquals(listOf(2, 0, 1), events[2])
         assertEquals(listOf(2, 0, 2), events[5])
+    }
+
+    @Test
+    fun secondPressDragAndReleaseKeepTheDoubleClickCount() {
+        val local = MousePadInput(center, {}, { _, type, button, count -> events.add(listOf(type, button, count)) },
+            { _, _, _, _, _ -> })
+        assertTrue(local.press(0, 1_000L))
+        local.release(1_020L)
+        assertTrue(local.press(0, 1_120L))
+        local.move(Offset(10f, 0f), IntSize(100, 100))
+        local.release(1_180L)
+        assertEquals(listOf(
+            listOf(1, 0, 1), listOf(2, 0, 1),
+            listOf(1, 0, 2), listOf(3, 0, 2), listOf(2, 0, 2)
+        ), events.filter { it.first() != 0 })
+
+        events.clear()
+        assertTrue(local.press(1, 1_200L))
+        local.move(Offset(10f, 0f), IntSize(100, 100))
+        local.release(1_220L)
+        assertEquals(listOf(listOf(1, 1, 1), listOf(3, 1, 1), listOf(2, 1, 1)),
+            events.filter { it.first() != 0 })
+    }
+
+    @Test
+    fun aSlowSecondPressIsANewSingleClick() {
+        assertTrue(input.press(0, 1_000L))
+        input.release(1_020L)
+        assertTrue(input.press(0, 1_600L))
+        input.release(1_620L)
+        assertEquals(listOf(1, 1, 1, 1), events.filter { it.first() == 1 || it.first() == 2 }
+            .map { it.last() })
+    }
+
+    @Test
+    fun delayedRecompositionCannotUndoTrackpadMotion() {
+        input.move(Offset(10f, 0f), IntSize(100, 100))
+        input.sync(center)
+        input.move(Offset(10f, 0f), IntSize(100, 100))
+        assertEquals(.77f, positions.last().x, .0001f)
+        input.sync(Offset(.77f, .5f))
+        input.move(Offset(10f, 0f), IntSize(100, 100))
+        assertEquals(.905f, positions.last().x, .0001f)
     }
 }

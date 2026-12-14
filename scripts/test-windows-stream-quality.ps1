@@ -48,18 +48,29 @@ var customRate = host.GetMethod("CustomBitrate", BindingFlags.Static | BindingFl
     .CreateDelegate<Func<int, int, int, int>>();
 var custom = new ClientStreamQualityConfig(MaxFps: 144, MaxBitrateKbps: 500_000);
 var original = custom with { Mode = 6, MaxBitrateKbps = 30_000 };
+var budget = Activator.CreateInstance(host.Assembly.GetType("OpenUU.Host.RelayStreamBudget", throwOnError: true),
+    1600, 25, 3200);
 foreach (var tier in Enum.GetValues<StreamNetworkTier>())
 {
     foreach (var q in new[] { custom, original })
     {
         var size = ((int, int, ushort, ushort))dimensions.Invoke(engine,
-            new object[] { 3840f, 2160f, 3840, 2160, tier, true, 280u, 0, q });
+            new object[] { 3840f, 2160f, 3840, 2160, tier, true, 280u, 0, q, null });
         Check(size.Item1 == 3840 && size.Item2 == 2160, $"{tier} reduced resolution for {q}");
         Check(fps(45, 0, q) == 144, $"Unexpected FPS for {q}");
         Check(bitrate(3840, 2160, 144, 0, q) == q.MaxBitrateKbps * 1000, $"Unexpected bitrate for {q}");
     }
     Console.WriteLine($"{tier} at 280 ms RTT passed native 4K, 144 FPS and 30/500 Mbps settings.");
 }
+var automatic = new ClientStreamQualityConfig(MaxFps: 144);
+var relaySize = ((int, int, ushort, ushort))dimensions.Invoke(engine,
+    new object[] { 3840f, 2160f, 3840, 2160, StreamNetworkTier.WanRelay, true, 0u, 0, automatic, budget });
+Check(relaySize.Item1 == 1600 && relaySize.Item2 == 900, "Auto relay resolution ignored its live budget");
+var directSize = ((int, int, ushort, ushort))dimensions.Invoke(engine,
+    new object[] { 3840f, 2160f, 3840, 2160, StreamNetworkTier.WanDirect, true, 20u, 0, automatic, null });
+Check(directSize.Item1 > 1600 && directSize.Item2 > 900 && directSize.Item1 * 9 == directSize.Item2 * 16,
+    "Direct migration retained a stale relay budget");
+Console.WriteLine("Auto relay budgets reduce quality without overriding manual high-quality settings.");
 
 foreach (int target in new[] {30, 60, 90, 144})
     Check(fps(45, 0, custom with { MaxFps = target }) == target, $"FPS selection failed for {target}");

@@ -42,9 +42,9 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -67,32 +67,40 @@ internal class MousePadInput(
     private var lastExternal = initialCursor
     private var lastClickTime = 0L
     private var lastClickButton = -1
+    private var heldClickCount = 1
+    private var awaitingExternal = false
     var held by mutableStateOf<Int?>(null)
         private set
     private var scrollAnchor: Offset? = null
 
     fun sync(position: Offset) {
         // Preserve deltas between recompositions while following external cursor updates.
-        if (lastExternal != position) cursor = position
+        if (lastExternal != position || !awaitingExternal) cursor = position
+        if (lastExternal != position) awaitingExternal = false
         lastExternal = position
     }
 
-    fun press(button: Int): Boolean {
+    private fun clickCount(button: Int, now: Long): Int =
+        if (button == lastClickButton && now - lastClickTime in 0..420L) 2 else 1
+
+    fun press(button: Int, now: Long = System.currentTimeMillis()): Boolean {
         if (held != null) return false
         held = button
+        heldClickCount = clickCount(button, now)
         onMouse(cursor, MOVE, button, 0)
-        onMouse(cursor, DOWN, button, 1)
+        onMouse(cursor, DOWN, button, heldClickCount)
         return true
     }
 
-    fun click(button: Int, now: Long = System.currentTimeMillis()) {
-        if (held != null) return
-        val count = if (button == lastClickButton && now - lastClickTime <= 420L) 2 else 1
+    fun click(button: Int, now: Long = System.currentTimeMillis()): Boolean {
+        if (held != null) return false
+        val count = clickCount(button, now)
         onMouse(cursor, MOVE, button, 0)
         onMouse(cursor, DOWN, button, count)
         onMouse(cursor, UP, button, count)
         lastClickButton = button
         lastClickTime = now
+        return true
     }
 
     fun move(delta: Offset, viewport: IntSize) {
@@ -101,16 +109,20 @@ internal class MousePadInput(
             (cursor.x + delta.x * 1.35f / viewport.width).coerceIn(0f, 1f),
             (cursor.y + delta.y * 1.35f / viewport.height).coerceIn(0f, 1f)
         )
+        awaitingExternal = true
         onCursorMoved(cursor)
         val button = held
         if (button == null) onMouse(cursor, MOVE, 0, 0)
-        else onMouse(cursor, DRAG, button, 1)
+        else onMouse(cursor, DRAG, button, heldClickCount)
     }
 
-    fun release() {
+    fun release(now: Long = System.currentTimeMillis()) {
         val button = held ?: return
         held = null
-        onMouse(cursor, UP, button, 1)
+        onMouse(cursor, UP, button, heldClickCount)
+        lastClickButton = button
+        lastClickTime = now
+        heldClickCount = 1
     }
 
     fun wheel(dy: Float) {
@@ -194,10 +206,8 @@ internal fun RemoteMousePad(
                 MousePadInput(cursorPos, { move(it) }, { n, e, b, c -> mouse(n, e, b, c) },
                     { n, x, y, p, m -> scroll(n, x, y, p, m) })
             }
-            var visualCursor by remember { mutableStateOf(cursorPos) }
             SideEffect {
                 input.sync(cursorPos)
-                visualCursor = cursorPos
             }
             DisposableEffect(input) {
                 onDispose {
@@ -206,14 +216,10 @@ internal fun RemoteMousePad(
                 }
             }
             val movePointer: (Offset) -> Unit = { input.move(it, viewport) }
-            val movePanel: (Offset) -> Unit = {
-                shift(it)
-                input.move(it, viewport)
-            }
             Box(position.size(width, height)) {
                 val shape = RoundedCornerShape(body * .37f, body * .37f, body * .28f, body * .28f)
                 MouseArea("mouse.move", Modifier.size(body, height).clip(shape)
-                    .background(Color(0xF7DFEBFF)).border(body * .018f, Color(0xFF8B939B), shape), movePanel)
+                    .background(Color(0xF7DFEBFF)).border(body * .018f, Color(0xFF8B939B), shape), shift)
                 Box(Modifier.size(body, height).clip(shape).background(Color(0xF7DFEBFF))
                     .border(body * .018f, Color(0xFF8B939B), shape)) {
                     for (button in 0..1) {
@@ -223,7 +229,7 @@ internal fun RemoteMousePad(
                             Modifier.absoluteOffset(x = body * .5f * button)
                                 .size(body * .5f, body * .635f)
                                 .background(if (input.held == button) Color(0xFFABCFFB) else Color.Transparent),
-                            movePointer, onTap = { input.click(button) },
+                            movePointer,
                             onStart = { input.press(button) }, onFinish = input::release
                         )
                     }
@@ -239,10 +245,10 @@ internal fun RemoteMousePad(
                     MouseArea("mouse.grip", Modifier.absoluteOffset(body * .37f, body * .505f)
                         .size(body * .26f), shift)
                 }
-                Icon(Icons.Rounded.DragIndicator, tr("mouse.move"),
+                Icon(Icons.Rounded.DragIndicator, contentDescription = null,
                     Modifier.absoluteOffset(body * .03f, body * .04f).size(body * .15f),
                     tint = Color(0xFF8B939B))
-                MousePadCursor(visualCursor, body)
+                MousePadCursor(body)
                 Box(Modifier.absoluteOffset(body, 0.dp).size(body * .32f).clip(CircleShape)
                     .clickable { expanded = false }, contentAlignment = Alignment.Center) {
                     Icon(Icons.Rounded.Close, tr("mouse.collapse"),
@@ -255,12 +261,8 @@ internal fun RemoteMousePad(
 }
 
 @Composable
-private fun MousePadCursor(position: Offset, width: Dp) {
-    val travelX = width * .5f
-    val travelY = width * .635f
-    Canvas(Modifier.absoluteOffset {
-        IntOffset((position.x * travelX.value).roundToInt(), (position.y * travelY.value).roundToInt())
-    }.size(width * .28f)) {
+private fun MousePadCursor(width: Dp) {
+    Canvas(Modifier.absoluteOffset(x = -width * .12f, y = -width * .18f).size(width * .28f)) {
         val path = Path().apply {
             moveTo(0f, 0f)
             lineTo(0f, size.height * .9f)
@@ -290,7 +292,7 @@ private fun MouseArea(
     val drag by rememberUpdatedState(onDrag)
     val tap by rememberUpdatedState(onTap)
     val finish by rememberUpdatedState(onFinish)
-    Box(modifier.semantics {
+    Box(modifier.clearAndSetSemantics {
         contentDescription = label
         if (onTap != null || labelKey == "mouse.left" || labelKey == "mouse.right") {
             role = Role.Button

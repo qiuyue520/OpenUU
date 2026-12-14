@@ -410,9 +410,9 @@ class VideoDecoderSurface(
         val activeCodec = codec ?: return true
         if (cachedGop.isEmpty()) return true
         for (frame in cachedGop) {
-            if (!recovery.canQueue(frame.isIdr)) continue
+            if (!recovery.canQueue(frame.isIdr)) return false
             try {
-                if (!queueRawSliceLocked(activeCodec, frame.data, frame.timestampUs, frame.isIdr)) {
+                if (queueRawSliceLocked(activeCodec, frame.data, frame.timestampUs, frame.isIdr) != InputResult.QUEUED) {
                     recoverLostReference()
                     return false
                 }
@@ -587,11 +587,7 @@ class VideoDecoderSurface(
                     cancelFirstFrameFlush()
                     stopAndReleaseCodec()
                 }
-                waitingForKeyframe = true
-                if (nowMs - lastResyncRequestMs >= 350L) {
-                    lastResyncRequestMs = nowMs
-                    onRequestKeyframe()
-                }
+                recoverLostReference()
                 return
             }
             val queueEmpty = synchronized(pendingLock) { pendingPackets.isEmpty() }

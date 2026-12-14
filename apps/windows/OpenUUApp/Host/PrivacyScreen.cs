@@ -215,14 +215,26 @@ internal sealed class PrivacyScreen
 
     private IntPtr HandleMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == 0x0312 && wParam.ToInt32() == EmergencyKeyId) DismissLocally();
+        if (msg != 0x0312 || wParam.ToInt32() != EmergencyKeyId) return IntPtr.Zero;
         handled = true;
+        DismissLocally();
         return IntPtr.Zero;
     }
 
     private void OnCoverClosed(object? sender, EventArgs args)
     {
-        if (sender is Window cover) _covers.Remove(cover);
+        if (sender is Window cover)
+        {
+            cover.Closed -= OnCoverClosed;
+            _covers.Remove(cover);
+        }
+        // A failed or replaced secondary display must not release input or the
+        // remaining privacy covers.
+        if (_covers.Count > 0)
+        {
+            Publish();
+            return;
+        }
         _dismissed = true;
         CloseAll();
         Publish();

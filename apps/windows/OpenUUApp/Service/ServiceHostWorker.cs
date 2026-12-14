@@ -34,6 +34,7 @@ public sealed class ServiceHostWorker : IDisposable
     private readonly bool _runningAsSystem;
 
     private readonly OpenUUBridge _hostBridge;
+    private readonly PrivacyScreen _privacyScreen;
     private readonly MultiWindowCaptureManager _captureManager = new();
     private readonly MobileViewportCoordinator _mobileViewport;
     private readonly InputInjector _inputInjector = new();
@@ -118,6 +119,7 @@ public sealed class ServiceHostWorker : IDisposable
     private ServiceHostWorker(string configDir, int sessionId)
     {
         _configDir = configDir;
+        _privacyScreen = new PrivacyScreen(new PrivacyWallpaper(configDir));
         _configPath = Path.Combine(configDir, "service_host_config.json");
         _dispatcher = Dispatcher.CurrentDispatcher;
         _dispatcher.UnhandledException += (_, exArgs) =>
@@ -131,6 +133,7 @@ public sealed class ServiceHostWorker : IDisposable
         _mobileViewport = new MobileViewportCoordinator(_configDir);
 
         _cfg = ServiceHostConfigStore.Load(_configPath);
+        _privacyScreen.UpdateSettings(_cfg.AllowPrivacyScreen, _cfg.PrivacyScreenMessage);
         L10n.Initialize(_cfg.AppLanguage);
         _lastStatusLog = L10n.T("status.ready");
 
@@ -290,6 +293,7 @@ public sealed class ServiceHostWorker : IDisposable
 
                 if (msg.StartsWith("client connected:", StringComparison.OrdinalIgnoreCase))
                 {
+                    _privacyScreen.Connected(_hostBridge);
                     _mobileViewport.CancelDisconnectGrace();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
@@ -303,6 +307,7 @@ public sealed class ServiceHostWorker : IDisposable
                 }
                 else if (msg.Contains("disconnected", StringComparison.OrdinalIgnoreCase))
                 {
+                    _privacyScreen.Disconnected();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
                     _hostLinkBadge = "";
@@ -320,6 +325,9 @@ public sealed class ServiceHostWorker : IDisposable
         {
             switch (evt.Type)
             {
+                case "host_screen_power_req" when evt.ScreenOff.HasValue:
+                    _dispatcher.BeginInvoke(() => _privacyScreen.Request(evt.ScreenOff.Value));
+                    break;
                 case "link_quality":
                 {
                     var tier = StreamNetworkTierExtensions.Parse(evt.LinkMode);
@@ -514,6 +522,7 @@ public sealed class ServiceHostWorker : IDisposable
         _activeStreamCount = 0;
         _hostLinkBadge = "";
         _captureManager.NetworkTier = StreamNetworkTier.Lan;
+        _privacyScreen.Disconnected();
         _hostBridge.StopHost();
         _sleepPreventer.SetEnabled(false);
         _isHostRunning = false;
@@ -852,7 +861,7 @@ public sealed class ServiceHostWorker : IDisposable
                 pinOrPortChanged = true;
             }
         }
-        if (p.TargetFps.HasValue && p.TargetFps.Value is 30 or 45 or 60)
+        if (p.TargetFps.HasValue && StreamFrameRateOptions.IsSupported(p.TargetFps.Value))
         {
             _cfg.TargetFps = p.TargetFps.Value;
             _captureManager.TargetFps = _cfg.TargetFps;
@@ -872,6 +881,13 @@ public sealed class ServiceHostWorker : IDisposable
             _cfg.MuteHostAudioDuringRemote = p.MuteHostAudioDuringRemote.Value;
             _clientRequestedMuteHost = null;
             SyncAudioPreferences();
+        }
+        if (p.AllowPrivacyScreen.HasValue || p.PrivacyScreenMessage != null)
+        {
+            if (p.AllowPrivacyScreen is bool allowed) _cfg.AllowPrivacyScreen = allowed;
+            if (p.PrivacyScreenMessage is string message)
+                _cfg.PrivacyScreenMessage = ServiceHostConfigModel.NormalizePrivacyMessage(message);
+            _privacyScreen.UpdateSettings(_cfg.AllowPrivacyScreen, _cfg.PrivacyScreenMessage);
         }
         if (p.ClipboardSyncEnabled.HasValue)
         {
@@ -950,6 +966,8 @@ public sealed class ServiceHostWorker : IDisposable
             HostPort = _cfg.HostPort,
             HostPin = _cfg.HostPin,
             AutoStartHost = _cfg.AutoStartHost,
+            AllowPrivacyScreen = _cfg.AllowPrivacyScreen,
+            PrivacyScreenMessage = _cfg.PrivacyScreenMessage,
             DeviceCode = snap.DeviceCode,
             FormattedCode = snap.FormattedCode,
             HostTicket = snap.HostTicket,
@@ -974,6 +992,7 @@ public sealed class ServiceHostWorker : IDisposable
 
     public void Dispose()
     {
+        _privacyScreen.Disconnected();
         if (_disposed) return;
         _disposed = true;
         try { _cts?.Cancel(); } catch { }

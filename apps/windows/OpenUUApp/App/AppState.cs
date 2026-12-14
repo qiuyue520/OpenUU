@@ -25,9 +25,13 @@ public sealed class UserPrefsModel
     public bool NotificationSync { get; set; } = true;
     public bool RemoteAudioSync { get; set; } = true;
     public bool MuteHostAudio { get; set; } = true;
+    public bool AllowPrivacyScreen { get; set; }
+    public string PrivacyScreenMessage { get; set; } = "";
     public bool DynamicRes { get; set; } = true;
     public int TargetFps { get; set; } = 45;
+    public int DefaultStreamMaxFps { get; set; } = 60;
     public uint DefaultQualityMode { get; set; } = 0;
+    public int DefaultCustomBitrateKbps { get; set; }
     public bool DebugHud { get; set; } = false;
     public bool MapCtrlToMacCommand { get; set; } = true;
     public string CaptureScheme { get; set; } = "main";
@@ -52,6 +56,8 @@ public sealed class AppState : ObservableBase, IDisposable
     public const string DefaultRelayToken = "openuu-public-relay-fair-use";
 
     public OpenUUBridge HostBridge { get; }
+    private readonly PrivacyScreen _privacyScreen;
+    internal PrivacyWallpaper Wallpaper { get; }
     public OpenUUBridge ProbeBridge { get; }
     public OpenUUBridge DiagBridge { get; }
     public AppUpdater Updater { get; } = new();
@@ -195,13 +201,31 @@ public sealed class AppState : ObservableBase, IDisposable
         get => _targetFps;
         set
         {
-            if (SetField(ref _targetFps, value))
+            int normalized = StreamFrameRateOptions.IsSupported(value) ? value : 45;
+            if (SetField(ref _targetFps, normalized))
             {
-                CaptureManager.TargetFps = value;
-                _prefs.TargetFps = value;
+                CaptureManager.TargetFps = normalized;
+                _prefs.TargetFps = normalized;
                 SavePrefs();
                 SyncHostDiagState();
-                PushServicePatchIfActive(new ServiceHostConfigPatch { TargetFps = value });
+                PushServicePatchIfActive(new ServiceHostConfigPatch { TargetFps = normalized });
+            }
+        }
+    }
+
+    private int _defaultStreamMaxFps = 60;
+    public int DefaultStreamMaxFps
+    {
+        get => _defaultStreamMaxFps;
+        set
+        {
+            int normalized = StreamFrameRateOptions.IsSupported(value) ? value : 60;
+            if (SetField(ref _defaultStreamMaxFps, normalized))
+            {
+                _prefs.DefaultStreamMaxFps = normalized;
+                SavePrefs();
+                foreach (var sess in _sessions.Values)
+                    sess.ApplyStreamFrameRate(normalized);
             }
         }
     }
@@ -212,13 +236,32 @@ public sealed class AppState : ObservableBase, IDisposable
         get => _defaultQualityMode;
         set
         {
-            uint clamped = value <= 4 ? value : 0u;
+            uint clamped = value <= 6 ? value : 0u;
+            if (_defaultCustomBitrateKbps > 0)
+                DefaultCustomBitrateKbps = 0;
             if (SetField(ref _defaultQualityMode, clamped))
             {
                 _prefs.DefaultQualityMode = clamped;
                 SavePrefs();
                 foreach (var sess in _sessions.Values)
                     sess.ApplyStreamQuality(clamped);
+            }
+        }
+    }
+
+    private int _defaultCustomBitrateKbps;
+    public int DefaultCustomBitrateKbps
+    {
+        get => _defaultCustomBitrateKbps;
+        set
+        {
+            int normalized = StreamBitrateOptions.NormalizeKbps(value);
+            if (SetField(ref _defaultCustomBitrateKbps, normalized))
+            {
+                _prefs.DefaultCustomBitrateKbps = normalized;
+                SavePrefs();
+                foreach (var sess in _sessions.Values)
+                    sess.ApplyStreamCustomBitrate(normalized);
             }
         }
     }
@@ -338,6 +381,42 @@ public sealed class AppState : ObservableBase, IDisposable
 
     private bool _clientRequestedAudioEnabled = true;
     private bool? _clientRequestedMuteHost;
+
+    private bool _allowPrivacyScreen;
+    private string _privacyScreenMessage = "";
+    private long _lastPrivacyEditTickMs;
+
+    public bool AllowPrivacyScreen
+    {
+        get => _allowPrivacyScreen;
+        set
+        {
+            if (SetField(ref _allowPrivacyScreen, value))
+                SavePrivacyScreenSettings(new ServiceHostConfigPatch { AllowPrivacyScreen = value });
+        }
+    }
+
+    public string PrivacyScreenMessage
+    {
+        get => _privacyScreenMessage;
+        set
+        {
+            var message = ServiceHostConfigModel.NormalizePrivacyMessage(value);
+            if (SetField(ref _privacyScreenMessage, message))
+                SavePrivacyScreenSettings(new ServiceHostConfigPatch { PrivacyScreenMessage = message });
+        }
+    }
+
+    private void SavePrivacyScreenSettings(ServiceHostConfigPatch patch)
+    {
+        _prefs.AllowPrivacyScreen = _allowPrivacyScreen;
+        _prefs.PrivacyScreenMessage = _privacyScreenMessage;
+        _privacyScreen.UpdateSettings(AllowPrivacyScreen, PrivacyScreenMessage);
+        SavePrefs();
+        if (_suppressServicePush) return;
+        _lastPrivacyEditTickMs = Environment.TickCount64;
+        PushServicePatchIfActive(patch);
+    }
 
     private bool _silentClickMode = true;
     public bool SilentClickMode
@@ -659,6 +738,12 @@ public sealed class AppState : ObservableBase, IDisposable
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenUU");
         Directory.CreateDirectory(appDataDir);
         _prefsPath = Path.Combine(appDataDir, "windows_prefs.json");
+        // The elevated desktop app and its service share one local wallpaper.
+        // Custom profiles and portable non-admin instances stay isolated.
+        var wallpaperDir = string.IsNullOrWhiteSpace(customConfigDir) && IsRunningAsAdministrator
+            ? OpenUUServiceConstants.ProgramDataConfigDir : appDataDir;
+        Wallpaper = new PrivacyWallpaper(wallpaperDir);
+        _privacyScreen = new PrivacyScreen(Wallpaper);
 
         LoadPrefs();
         _statusLog = L10n.T("status.ready");
@@ -744,9 +829,14 @@ public sealed class AppState : ObservableBase, IDisposable
         _notificationSyncEnabled = _prefs.NotificationSync;
         _remoteAudioEnabled = _prefs.RemoteAudioSync;
         _muteHostAudioDuringRemote = _prefs.MuteHostAudio;
+        _allowPrivacyScreen = _prefs.AllowPrivacyScreen;
+        _privacyScreenMessage = ServiceHostConfigModel.NormalizePrivacyMessage(_prefs.PrivacyScreenMessage);
+        _privacyScreen.UpdateSettings(AllowPrivacyScreen, PrivacyScreenMessage);
         _dynamicResolutionBoost = _prefs.DynamicRes;
-        _targetFps = _prefs.TargetFps is 30 or 45 or 60 ? _prefs.TargetFps : 45;
-        _defaultQualityMode = _prefs.DefaultQualityMode <= 4 ? _prefs.DefaultQualityMode : 0u;
+        _targetFps = StreamFrameRateOptions.IsSupported(_prefs.TargetFps) ? _prefs.TargetFps : 45;
+        _defaultStreamMaxFps = StreamFrameRateOptions.IsSupported(_prefs.DefaultStreamMaxFps) ? _prefs.DefaultStreamMaxFps : 60;
+        _defaultQualityMode = _prefs.DefaultQualityMode <= 6 ? _prefs.DefaultQualityMode : 0u;
+        _defaultCustomBitrateKbps = StreamBitrateOptions.NormalizeKbps(_prefs.DefaultCustomBitrateKbps);
         _showDebugHud = _prefs.DebugHud;
         _mapCtrlToMacCommand = _prefs.MapCtrlToMacCommand;
         _captureScheme = string.IsNullOrWhiteSpace(_prefs.CaptureScheme) ? "main" : _prefs.CaptureScheme;
@@ -833,6 +923,7 @@ public sealed class AppState : ObservableBase, IDisposable
 
                 if (msg.StartsWith("client connected:", StringComparison.OrdinalIgnoreCase))
                 {
+                    _privacyScreen.Connected(HostBridge);
                     MobileViewport.CancelDisconnectGrace();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
@@ -846,6 +937,7 @@ public sealed class AppState : ObservableBase, IDisposable
                 }
                 else if (msg.Contains("disconnected", StringComparison.OrdinalIgnoreCase))
                 {
+                    _privacyScreen.Disconnected();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
                     HostLinkBadge = "";
@@ -865,6 +957,9 @@ public sealed class AppState : ObservableBase, IDisposable
         {
             switch (evt.Type)
             {
+                case "host_screen_power_req" when evt.ScreenOff.HasValue:
+                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(() => _privacyScreen.Request(evt.ScreenOff.Value));
+                    break;
                 case "link_quality":
                 {
                     var tier = StreamNetworkTierExtensions.Parse(evt.LinkMode);
@@ -1301,6 +1396,8 @@ public sealed class AppState : ObservableBase, IDisposable
             MapCtrlToMacCommandPref = _mapCtrlToMacCommand
         };
         sess.ApplyStreamQuality(_defaultQualityMode);
+        sess.ApplyStreamFrameRate(_defaultStreamMaxFps);
+        sess.ApplyStreamCustomBitrate(_defaultCustomBitrateKbps);
 
         sess.OnStateMutated = () =>
         {
@@ -1584,6 +1681,7 @@ public sealed class AppState : ObservableBase, IDisposable
         ActiveStreamCount = 0;
         HostLinkBadge = "";
         CaptureManager.NetworkTier = StreamNetworkTier.Lan;
+        _privacyScreen.Disconnected();
         HostBridge.StopHost();
         SleepPreventer.SetEnabled(false);
         IsHostRunning = false;
@@ -1672,6 +1770,8 @@ public sealed class AppState : ObservableBase, IDisposable
         DynamicResolutionBoost = _dynamicResolutionBoost,
         RemoteAudioEnabled = _remoteAudioEnabled,
         MuteHostAudioDuringRemote = _muteHostAudioDuringRemote,
+        AllowPrivacyScreen = _allowPrivacyScreen,
+        PrivacyScreenMessage = _privacyScreenMessage,
         ClipboardSyncEnabled = _clipboardSyncEnabled,
         NotificationSyncEnabled = _notificationSyncEnabled,
         SilentClickMode = _silentClickMode,
@@ -1768,6 +1868,7 @@ public sealed class AppState : ObservableBase, IDisposable
                     {
                         // Stop any redundant in-process Host so the SYSTEM service exclusively owns Host networking.
                         CaptureManager.StopAll();
+                        _privacyScreen.Disconnected();
                         HostBridge.StopHost();
                         SleepPreventer.SetEnabled(false);
                     }
@@ -1811,6 +1912,13 @@ public sealed class AppState : ObservableBase, IDisposable
             ActiveStreamCount = st.ActiveStreamCount;
             HostPort = st.HostPort > 0 ? st.HostPort : (ushort)39481;
             AutoStartHostOnLaunch = st.AutoStartHost;
+
+            // A response already in flight may predate a local edit. Older services omit both fields.
+            if (Environment.TickCount64 - _lastPrivacyEditTickMs >= 2000)
+            {
+                if (st.AllowPrivacyScreen is bool allowed) AllowPrivacyScreen = allowed;
+                if (st.PrivacyScreenMessage is string message) PrivacyScreenMessage = message;
+            }
 
             bool recentLocalPinEdit = Environment.TickCount64 - _lastLocalPinEditTickMs < 1500;
             if (!recentLocalPinEdit && !string.IsNullOrEmpty(st.HostPin) && st.HostPin != _hostPin)
@@ -1922,6 +2030,8 @@ public sealed class AppState : ObservableBase, IDisposable
             seededCfg.DynamicResolutionBoost = _dynamicResolutionBoost;
             seededCfg.RemoteAudioEnabled = _remoteAudioEnabled;
             seededCfg.MuteHostAudioDuringRemote = _muteHostAudioDuringRemote;
+            seededCfg.AllowPrivacyScreen = _allowPrivacyScreen;
+            seededCfg.PrivacyScreenMessage = _privacyScreenMessage;
             seededCfg.ClipboardSyncEnabled = _clipboardSyncEnabled;
             seededCfg.NotificationSyncEnabled = _notificationSyncEnabled;
             seededCfg.SilentClickMode = _silentClickMode;
@@ -2361,6 +2471,7 @@ public sealed class AppState : ObservableBase, IDisposable
 
     public void Dispose()
     {
+        _privacyScreen.Disconnected();
         L10n.LanguageChanged -= OnLanguageChanged;
         try { _pinSyncDebounceCts?.Cancel(); } catch { }
         try { _pinSyncDebounceCts?.Dispose(); } catch { }

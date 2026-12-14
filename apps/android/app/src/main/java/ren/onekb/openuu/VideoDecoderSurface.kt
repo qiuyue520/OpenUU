@@ -25,6 +25,7 @@ class VideoDecoderSurface(
         const val CODEC_HEVC = 2
         const val FLAG_KEYFRAME = 0x01
         const val MAX_CACHED_GOP_FRAMES = 16
+        const val MAX_FRAME_BYTES = 16 * 1024 * 1024 // MAX_VIDEO_FRAME_LEN on the wire
         const val MAX_PENDING_QUEUE_FRAMES = 6
         const val MAX_FIRST_FRAME_BUMPS = 4
         val START_CODE_4 = byteArrayOf(0, 0, 0, 1)
@@ -62,6 +63,8 @@ class VideoDecoderSurface(
     private var lastResyncRequestMs = 0L
 
     private var surface: Surface? = null
+    private var displayFps = 0
+    private var inputSizeHint = 0
     private var codec: MediaCodec? = null
     private var configuredCodecType: Int = 0
     private var configuredWidth: Int = 0
@@ -182,6 +185,23 @@ class VideoDecoderSurface(
         handler.postDelayed(firstFrameFlushRunnable, 8L)
     }
 
+    fun setDisplayFrameRate(fps: Int) {
+        if (isPopover || released.get() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        handler.post {
+            if (displayFps == fps || released.get()) return@post
+            displayFps = fps
+            applyDisplayFrameRate()
+        }
+    }
+
+    private fun applyDisplayFrameRate() {
+        val target = surface ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && displayFps > 0 && target.isValid) {
+            // A hint only. Android chooses a compatible mode for the current display.
+            runCatching { target.setFrameRate(displayFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        }
+    }
+
     fun attachSurface(newSurface: Surface?) {
         if (released.get()) return
         handler.post {
@@ -197,6 +217,7 @@ class VideoDecoderSurface(
                 return@post
             }
             surface = newSurface
+            applyDisplayFrameRate()
             firstFrameNotified = false
             totalDecodedFrames = 0L
             lastRenderedPtsUs = 0L
@@ -254,6 +275,7 @@ class VideoDecoderSurface(
             cachedSps = null
             cachedPps = null
             cachedGop.clear()
+            inputSizeHint = 0
             configuredCodecType = 0
             configuredWidth = 0
             configuredHeight = 0
@@ -339,27 +361,29 @@ class VideoDecoderSurface(
         scheduleFirstFrameFlushIfNeeded()
     }
 
+    private enum class InputResult { QUEUED, BUSY, TOO_LARGE }
+
     private fun queueRawSliceLocked(
         activeCodec: MediaCodec,
         data: ByteArray,
         timestampUs: Long,
         isIdr: Boolean
-    ): Boolean {
+    ): InputResult {
         val inIdx = activeCodec.dequeueInputBuffer(12_000L)
-        if (inIdx < 0) return false
-        val inputBuf = activeCodec.getInputBuffer(inIdx) ?: return false
+        if (inIdx < 0) return InputResult.BUSY
+        val inputBuf = activeCodec.getInputBuffer(inIdx) ?: return InputResult.BUSY
         inputBuf.clear()
         return if (inputBuf.capacity() < data.size) {
             Log.w(TAG, "Frame larger than MediaCodec input buffer (${data.size} > ${inputBuf.capacity()})")
             activeCodec.queueInputBuffer(inIdx, 0, 0, timestampUs, 0)
-            false
+            InputResult.TOO_LARGE
         } else {
             inputBuf.put(data)
             val safePts = if (timestampUs > lastQueuedPtsUs) timestampUs else (lastQueuedPtsUs + 1_000L)
             lastQueuedPtsUs = safePts
             val bufFlags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             activeCodec.queueInputBuffer(inIdx, 0, data.size, safePts, bufFlags)
-            true
+            InputResult.QUEUED
         }
     }
 
@@ -498,7 +522,21 @@ class VideoDecoderSurface(
 
         try {
             cancelTailDrain()
-            queueRawSliceLocked(activeCodec, data, timestampUs, isIdr)
+            if (queueRawSliceLocked(activeCodec, data, timestampUs, isIdr) == InputResult.TOO_LARGE) {
+                // Large IDRs can exceed the decoder's default input buffers. Grow
+                // only after a real overflow, without allocating 16 MiB for every stream.
+                if (data.size > inputSizeHint && data.size <= MAX_FRAME_BYTES) {
+                    inputSizeHint = Integer.highestOneBit(data.size - 1) shl 1
+                    cancelFirstFrameFlush()
+                    stopAndReleaseCodec()
+                }
+                waitingForKeyframe = true
+                if (nowMs - lastResyncRequestMs >= 350L) {
+                    lastResyncRequestMs = nowMs
+                    onRequestKeyframe()
+                }
+                return
+            }
             val queueEmpty = synchronized(pendingLock) { pendingPackets.isEmpty() }
             drainOutputLocked(activeCodec, codecType, safeW, safeH, waitOnEmptyQueue = queueEmpty)
             scheduleFirstFrameFlushIfNeeded()
@@ -670,6 +708,7 @@ class VideoDecoderSurface(
             val fmt = MediaFormat.createVideoFormat(mime, fmtW, fmtH)
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
             fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            if (inputSizeHint > 0) fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, inputSizeHint)
             if (withLowLatency) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -741,8 +780,14 @@ class VideoDecoderSurface(
             return null
         }
 
-        val started = (if (preferredName != null) tryConfigureAndStart(preferredName) else null)
+        fun startDecoder() = (if (preferredName != null) tryConfigureAndStart(preferredName) else null)
             ?: tryConfigureAndStart(null)
+        var started = startDecoder()
+        if (started == null && inputSizeHint > 0) {
+            // A device may reject the requested allocation. Keep smaller frames decodable.
+            inputSizeHint = 0
+            started = startDecoder()
+        }
         if (started == null) {
             Log.e(TAG, "Failed to configure any MediaCodec for $mime ${width}x${height}")
             stopAndReleaseCodec()

@@ -4,6 +4,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object OpenUUConstants {
+    const val MAX_STREAM_MBPS = 500
+    const val MAX_STREAM_KBPS = MAX_STREAM_MBPS * 1_000
+    const val MAX_STREAM_BPS = MAX_STREAM_KBPS * 1_000
     const val DEFAULT_PORT = 39481
     const val FULL_DESKTOP_BUNDLE_ID = "__openuu_full_desktop__"
     const val FULL_DESKTOP_WINDOW_ID: Int = 0x7FFF_FF00
@@ -89,6 +92,8 @@ object MacKeyCodes {
     const val GRAVE = 50
     const val DELETE = 51
     const val ESCAPE = 53
+    const val LEFT_COMMAND = 55
+    const val CAPS_LOCK = 57
     const val F5 = 96
     const val F6 = 97
     const val F7 = 98
@@ -270,53 +275,57 @@ data class ResolvedStreamQuality(
     val preferHevc: Boolean
 )
 
+enum class StreamFrameRate(val fps: Int, val label: String) {
+    FPS_30(30, "30"), FPS_60(60, "60"), FPS_90(90, "90"), FPS_144(144, "144");
+
+    companion object {
+        fun fromPref(raw: Int): StreamFrameRate = entries.firstOrNull { it.fps == raw } ?: FPS_60
+    }
+}
+
 enum class StreamQualityPreset(
     val prefValue: String,
     val modeCode: Int,
     private val shortLabelKey: String,
     private val detailLabelKey: String,
     val maxLongEdge: Int,
-    val maxFps: Int,
     val maxBitrateKbps: Int,
     val preferHevc: Boolean
 ) {
-    AUTO("auto", 0, "quality.auto", "quality.auto.detail", 0, 0, 0, true),
-    HIGH("high", 1, "quality.high", "quality.high.detail", 2560, 60, 8500, false),
-    BALANCED("balanced", 2, "quality.balanced", "quality.balanced.detail", 1920, 45, 3400, true),
-    SMOOTH("smooth", 3, "quality.smooth", "quality.smooth.detail", 1280, 30, 1500, true),
-    LOW("low", 4, "quality.low", "quality.low.detail", 960, 24, 780, true);
+    AUTO("auto", 0, "quality.auto", "quality.auto.detail", 0, 0, true),
+    HIGH("high", 1, "quality.high", "quality.high.detail", 2560, 8_000, false),
+    BALANCED("balanced", 2, "quality.balanced", "quality.balanced.detail", 1920, 3_400, true),
+    SMOOTH("smooth", 3, "quality.smooth", "quality.smooth.detail", 1280, 1_500, true),
+    LOW("low", 4, "quality.low", "quality.low.detail", 960, 780, true),
+    ULTRA("ultra", 5, "quality.ultra", "quality.ultra.detail", 3840, 14_000, true),
+    ORIGINAL("original", 6, "quality.original", "quality.original.detail", 0, 30_000, false);
 
     val shortLabel: String get() = L10n.t(shortLabelKey)
     val detailLabel: String get() = L10n.t(detailLabelKey)
 
-    fun resolveForLink(linkMode: String, rttMs: Int): ResolvedStreamQuality {
+    fun resolveForLink(
+        linkMode: String,
+        rttMs: Int,
+        maxFps: Int = 60,
+        customBitrateKbps: Int = 0
+    ): ResolvedStreamQuality {
+        val selectedFps = maxFps.coerceIn(30, 144)
+        if (customBitrateKbps > 0) {
+            // Mode 0 with an explicit bitrate requests the host's native resolution.
+            val customBitrate = customBitrateKbps.coerceIn(1_000, OpenUUConstants.MAX_STREAM_KBPS)
+            return ResolvedStreamQuality(0, 0, selectedFps, customBitrate, true)
+        }
         if (this != AUTO) {
             return ResolvedStreamQuality(
                 qualityMode = modeCode,
                 maxLongEdge = maxLongEdge,
-                maxFps = maxFps,
+                maxFps = selectedFps,
                 maxBitrateKbps = maxBitrateKbps,
                 preferHevc = preferHevc
             )
         }
-        return when (linkMode) {
-            "lan" -> if (rttMs >= 60) {
-                ResolvedStreamQuality(0, 1600, 36, 2400, true)
-            } else {
-                ResolvedStreamQuality(0, 1920, 45, 4500, true)
-            }
-            "wan_direct", "p2p", "ipv6" -> when {
-                rttMs >= 160 -> ResolvedStreamQuality(0, 1600, 24, 1800, true)
-                rttMs >= 60 -> ResolvedStreamQuality(0, 1920, 30, 3000, true)
-                else -> ResolvedStreamQuality(0, 1920, 40, 4000, true)
-            }
-            "wan_relay", "relay" -> when {
-                rttMs >= 260 -> ResolvedStreamQuality(0, 1280, 18, 1300, true)
-                rttMs >= 160 -> ResolvedStreamQuality(0, 1600, 24, 2600, true)
-                else -> ResolvedStreamQuality(0, 1920, 30, 4500, true)
-            }
-            else -> ResolvedStreamQuality(0, 1600, 36, 2400, true)
-        }
+        // Only a zero bitrate with mode 0 asks the host to select both values automatically.
+        return ResolvedStreamQuality(0, 0, selectedFps, 0, true)
     }
 
     companion object {

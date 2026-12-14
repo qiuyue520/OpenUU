@@ -1026,10 +1026,13 @@ class AndroidHostService : Service(), NativeCallbackListener {
 
         val cq = clientQuality
         if (cq != null) {
-            if (cq.maxLongEdge > 0) maxEdge = minOf(maxEdge, cq.maxLongEdge)
-            if (cq.maxFps > 0) fps = minOf(fps, cq.maxFps)
-            if (cq.maxBitrateKbps > 0) kbps = minOf(kbps, cq.maxBitrateKbps)
-            preferHevc = preferHevc || cq.preferHevc
+            // Client profiles are explicit requests, not ceilings below the host's Auto defaults.
+            // Congestion policy below remains the final network-safety cap.
+            if (cq.maxLongEdge > 0) maxEdge = cq.maxLongEdge
+            if (cq.maxFps > 0) fps = cq.maxFps
+            if (cq.maxBitrateKbps > 0) kbps = cq.maxBitrateKbps
+            if (cq.qualityMode == 6) maxEdge = 4096 // Original: do not downscale a native 4K-class screen.
+            preferHevc = cq.preferHevc
         }
 
         when (congestionLevel) {
@@ -1053,9 +1056,9 @@ class AndroidHostService : Service(), NativeCallbackListener {
             preferHevc = false
         }
 
-        val clampedEdge = maxEdge.coerceIn(720, 2560)
-        val clampedFps = fps.coerceIn(20, 60)
-        val clampedBps = (kbps * 1000).coerceIn(380_000, 12_000_000)
+        val clampedEdge = maxEdge.coerceIn(720, 4096)
+        val clampedFps = fps.coerceIn(20, 144)
+        val clampedBps = (kbps * 1000).coerceIn(380_000, 30_000_000)
 
         val resTag = when {
             clampedEdge >= 2200 -> "2K"

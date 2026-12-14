@@ -29,12 +29,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
 #include <string>
 #include <vector>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 // MF_LOW_LATENCY {9C27891A-ED7A-40E1-88E8-B22727A024EE}
 static const GUID kOpenUUMfLowLatency =
@@ -274,6 +278,38 @@ void convert_bgra_to_nv12_bt709(
     const int maxSrcX = std::max(0, src_width - 1);
     const int maxSrcY = std::max(0, src_height - 1);
 
+#if defined(_M_X64) || defined(__SSE2__)
+    // Eight pixels per row. Y and the biased chroma numerators fit in unsigned
+    // 16 bits, so the high byte matches the scalar fixed-point result exactly.
+    struct Channels { __m128i b, g, r; };
+    auto convertRow = [](const uint8_t *src, uint8_t *dst) {
+        const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src));
+        const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + 16));
+        const __m128i mask = _mm_set1_epi32(255);
+        const auto plane = [mask](__m128i a, __m128i b) {
+            return _mm_packs_epi32(_mm_and_si128(a, mask), _mm_and_si128(b, mask));
+        };
+        const __m128i b = plane(lo, hi);
+        const __m128i g = plane(_mm_srli_epi32(lo, 8), _mm_srli_epi32(hi, 8));
+        const __m128i r = plane(_mm_srli_epi32(lo, 16), _mm_srli_epi32(hi, 16));
+        __m128i luma = _mm_add_epi16(_mm_slli_epi16(b, 4), _mm_set1_epi16(16 * 256 + 128));
+        luma = _mm_add_epi16(luma, _mm_mullo_epi16(g, _mm_set1_epi16(157)));
+        luma = _mm_add_epi16(luma, _mm_mullo_epi16(r, _mm_set1_epi16(47)));
+        luma = _mm_srli_epi16(luma, 8);
+        _mm_storel_epi64(reinterpret_cast<__m128i *>(dst), _mm_packus_epi16(luma, luma));
+        return Channels{b, g, r};
+    };
+    auto avg2x2 = [](__m128i top, __m128i bottom) {
+        // Round once after summing all four pixels. Duplicate each result for U and V.
+        __m128i sum = _mm_madd_epi16(_mm_add_epi16(top, bottom), _mm_set1_epi16(1));
+        __m128i avg = _mm_srli_epi32(_mm_add_epi32(sum, _mm_set1_epi32(2)), 2);
+        return _mm_or_si128(avg, _mm_slli_epi32(avg, 16));
+    };
+    auto uvWeights = [](short u, short v) {
+        return _mm_unpacklo_epi16(_mm_set1_epi16(u), _mm_set1_epi16(v));
+    };
+#endif
+
     for (int y = 0; y < evenEncH; y += 2) {
         const int sy0 = std::min(y, maxSrcY);
         const int sy1 = std::min(y + 1, maxSrcY);
@@ -283,7 +319,23 @@ void convert_bgra_to_nv12_bt709(
         uint8_t *yRow1 = dst_y + static_cast<size_t>(y + 1) * y_stride;
         uint8_t *uvRow = dst_uv + static_cast<size_t>(y / 2) * uv_stride;
 
-        for (int x = 0; x < evenEncW; x += 2) {
+        int x = 0;
+#if defined(_M_X64) || defined(__SSE2__)
+        for (; x + 8 <= std::min(src_width, evenEncW); x += 8) {
+            const Channels top = convertRow(srcRow0 + x * 4, yRow0 + x);
+            const Channels bottom = convertRow(srcRow1 + x * 4, yRow1 + x);
+            const __m128i b = avg2x2(top.b, bottom.b);
+            const __m128i g = avg2x2(top.g, bottom.g);
+            const __m128i r = avg2x2(top.r, bottom.r);
+            __m128i uv = _mm_mullo_epi16(b, uvWeights(112, -10));
+            uv = _mm_add_epi16(uv, _mm_mullo_epi16(g, uvWeights(-87, -102)));
+            uv = _mm_add_epi16(uv, _mm_mullo_epi16(r, uvWeights(-26, 112)));
+            uv = _mm_srli_epi16(_mm_add_epi16(uv, _mm_set1_epi16(128 - 32768)), 8);
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(uvRow + x), _mm_packus_epi16(uv, uv));
+        }
+#endif
+        // Tail and repeated edge pixels for macroblock padding.
+        for (; x < evenEncW; x += 2) {
             const int sx0 = std::min(x, maxSrcX);
             const int sx1 = std::min(x + 1, maxSrcX);
 
@@ -411,13 +463,31 @@ void set_variant_bool_or_u32(ICodecAPI *codecApi, const GUID &guid, bool val) {
     }
 }
 
-void set_variant_u32(ICodecAPI *codecApi, const GUID &guid, uint32_t val) {
-    if (!codecApi) return;
+HRESULT set_variant_u32(ICodecAPI *codecApi, const GUID &guid, uint32_t val) {
+    if (!codecApi) return E_NOINTERFACE;
     VARIANT v;
     VariantInit(&v);
     v.vt = VT_UI4;
     v.ulVal = val;
-    codecApi->SetValue(&guid, &v);
+    return codecApi->SetValue(&guid, &v);
+}
+
+// Some drivers accept an out-of-range MF_MT_AVG_BITRATE, then silently
+// revert to their default. Use the selected transform's advertised maximum.
+int32_t encoder_bitrate_limit(ICodecAPI *api) {
+    if (!api) return INT32_MAX;
+    VARIANT low{}, high{}, step{};
+    int32_t limit = INT32_MAX;
+    if (SUCCEEDED(api->GetParameterRange(&CODECAPI_AVEncCommonMeanBitRate, &low, &high, &step))) {
+        if (high.vt == VT_UI4 && high.ulVal >= 500000 && high.ulVal <= INT32_MAX)
+            limit = static_cast<int32_t>(high.ulVal);
+        else if (high.vt == VT_I4 && high.lVal >= 500000)
+            limit = high.lVal;
+    }
+    VariantClear(&low);
+    VariantClear(&high);
+    VariantClear(&step);
+    return limit;
 }
 
 } // namespace
@@ -435,6 +505,7 @@ struct OpenUUWinEncoder {
     int32_t height = 0;
     int32_t fps = 30;
     int32_t bitrate = 4000000;
+    int32_t bitrateLimit = INT32_MAX;
     DWORD inputStreamId = 0;
     DWORD outputStreamId = 0;
     bool providesOutputSamples = false;
@@ -442,11 +513,11 @@ struct OpenUUWinEncoder {
     bool forceNextKeyframe = true;
     bool emittedFirstFrame = false;
     int32_t pendingAsyncOutputs = 0;
+    HANDLE outputPollTimer = nullptr;
 
     std::vector<uint8_t> cachedVps;
     std::vector<uint8_t> cachedSps;
     std::vector<uint8_t> cachedPps;
-    std::vector<uint8_t> nv12Scratch;
 };
 
 struct OpenUUWinDecoder {
@@ -818,7 +889,9 @@ bool try_init_encoder_mft(
         }
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outType->SetGUID(MF_MT_SUBTYPE, outInfo.guidSubtype);
-        outType->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(enc->bitrate));
+        const int32_t bitrateLimit = encoder_bitrate_limit(codecApi.Get());
+        const int32_t selectedBitrate = std::min(enc->bitrate, bitrateLimit);
+        outType->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(selectedBitrate));
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
         outType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
@@ -941,8 +1014,14 @@ bool try_init_encoder_mft(
         }
 
         mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-        mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        // Some hardware transforms only report unsupported format/rate combinations
+        // when streaming starts. Let the caller try another encoder in that case.
+        HRESULT begin = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        HRESULT start = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        if ((FAILED(begin) && begin != E_NOTIMPL) || (FAILED(start) && start != E_NOTIMPL)) {
+            activates[i]->ShutdownObject();
+            continue;
+        }
 
         // Extract initial SPS/PPS sequence header if exposed on output media type
         ComPtr<IMFMediaType> curOut;
@@ -952,6 +1031,8 @@ bool try_init_encoder_mft(
 
         enc->mft = mft;
         enc->codecApi = codecApi;
+        enc->bitrate = selectedBitrate;
+        enc->bitrateLimit = bitrateLimit;
         enc->eventGen = evGen;
         enc->isAsync = isAsync;
         enc->isHardware = hardwareOnly;
@@ -1061,7 +1142,12 @@ OPENUU_MEDIA_API OpenUUWinEncoder *openuu_encoder_create(
     // Preserve exact even dimensions (e.g. 1920x1080) without vertical/horizontal stretching!
     const int32_t evenW = std::max(64, width & ~1);
     const int32_t evenH = std::max(64, height & ~1);
-    fps = std::clamp(fps, 15, 60);
+    // The host supplies a signed 32-bit BGRA buffer. Check the largest padded
+    // dimensions before doing any stride, NV12 or sample-size arithmetic.
+    const int64_t paddedW = (static_cast<int64_t>(evenW) + 15) & ~15LL;
+    const int64_t paddedH = (static_cast<int64_t>(evenH) + 15) & ~15LL;
+    if (paddedW * paddedH > INT32_MAX / 4) return nullptr;
+    fps = std::clamp(fps, 15, 144);
     bitrate_bps = std::max(500000, bitrate_bps);
 
     auto *enc = new OpenUUWinEncoder();
@@ -1073,19 +1159,24 @@ OPENUU_MEDIA_API OpenUUWinEncoder *openuu_encoder_create(
     enc->bitrate = bitrate_bps;
 
     auto tryAllCodecs = [&]() -> bool {
-        if (preferred_codec == 2) {
-            if (try_init_encoder_mft(enc, 2, false) || try_init_encoder_mft(enc, 2, true)) {
-                return true;
+        // A software encoder can accept e.g. 144 fps without keeping up with
+        // capture. For demanding streams try both GPU codecs before software.
+        if (fps > 60 || bitrate_bps > 30000000) {
+            for (bool hardware : {true, false}) {
+                if (preferred_codec == 2 && try_init_encoder_mft(enc, 2, hardware)) return true;
+                if (try_init_encoder_mft(enc, 1, hardware)) return true;
             }
+            return false;
         }
+        if (preferred_codec == 2 && (try_init_encoder_mft(enc, 2, false) || try_init_encoder_mft(enc, 2, true))) return true;
         return try_init_encoder_mft(enc, 1, false) || try_init_encoder_mft(enc, 1, true);
     };
 
     bool initialized = tryAllCodecs();
     if (!initialized && ((evenW & 15) != 0 || (evenH & 15) != 0)) {
         // Fallback for legacy MFTs requiring 16x16 macroblock-aligned buffers: pad edge pixels without stretching!
-        enc->width = (evenW + 15) & ~15;
-        enc->height = (evenH + 15) & ~15;
+        enc->width = static_cast<int32_t>(paddedW);
+        enc->height = static_cast<int32_t>(paddedH);
         initialized = tryAllCodecs();
     }
     if (!initialized) {
@@ -1093,7 +1184,12 @@ OPENUU_MEDIA_API OpenUUWinEncoder *openuu_encoder_create(
         return nullptr;
     }
 
-    enc->nv12Scratch.resize(static_cast<size_t>(enc->width) * enc->height * 3 / 2, 0);
+    if (enc->isAsync) {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, available since Win10 1803.
+        // Sleep(1) alone can consume more than a complete 144 Hz frame.
+        enc->outputPollTimer = CreateWaitableTimerExW(
+            nullptr, nullptr, 0x00000002, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    }
     if (out_actual_codec) *out_actual_codec = enc->codec;
     if (out_is_hw) *out_is_hw = enc->isHardware ? 1 : 0;
     return enc;
@@ -1105,6 +1201,7 @@ OPENUU_MEDIA_API void openuu_encoder_destroy(OpenUUWinEncoder *enc) {
         enc->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, enc->inputStreamId);
         enc->mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
     }
+    if (enc->outputPollTimer) CloseHandle(enc->outputPollTimer);
     delete enc;
 }
 
@@ -1114,13 +1211,19 @@ OPENUU_MEDIA_API void openuu_encoder_force_keyframe(OpenUUWinEncoder *enc) {
     }
 }
 
+OPENUU_MEDIA_API int32_t openuu_encoder_bitrate_limit(OpenUUWinEncoder *enc) {
+    return enc ? enc->bitrateLimit : INT32_MAX;
+}
+
 OPENUU_MEDIA_API int32_t openuu_encoder_set_bitrate(OpenUUWinEncoder *enc, int32_t bitrate_bps, int32_t fps) {
     if (!enc || !enc->mft) return -1;
-    enc->bitrate = std::max(500000, bitrate_bps);
-    enc->fps = std::clamp(fps, 15, 60);
-    if (enc->codecApi) {
-        set_variant_u32(enc->codecApi.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<uint32_t>(enc->bitrate));
+    bitrate_bps = std::clamp(bitrate_bps, 500000, enc->bitrateLimit);
+    if (bitrate_bps != enc->bitrate) {
+        if (FAILED(set_variant_u32(enc->codecApi.Get(), CODECAPI_AVEncCommonMeanBitRate,
+                                   static_cast<uint32_t>(bitrate_bps)))) return -2;
+        enc->bitrate = bitrate_bps;
     }
+    enc->fps = std::clamp(fps, 15, 144);
     return 0;
 }
 
@@ -1133,7 +1236,8 @@ OPENUU_MEDIA_API int32_t openuu_encoder_encode_bgra(
     int32_t out_buf_capacity,
     uint8_t *out_is_keyframe
 ) {
-    if (!enc || !enc->mft || !bgra_data || !out_buf || out_buf_capacity < 1024) {
+    if (!enc || !enc->mft || !bgra_data || !out_buf || out_buf_capacity < 1024 ||
+        bgra_stride < enc->srcWidth * 4) {
         return -1;
     }
     if (out_is_keyframe) *out_is_keyframe = 0;
@@ -1208,7 +1312,11 @@ OPENUU_MEDIA_API int32_t openuu_encoder_encode_bgra(
     std::vector<uint8_t> rawAnnexB;
     bool sampleCleanPoint = false;
     bool gotEncodedSample = false;
-    const int maxWaitMs = requestedKeyframe ? 30 : 15;
+    // Bound the entire polling loop, including renegotiation after a format change.
+    // A delayed async sample will be picked up on the next encode call.
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::microseconds(
+        requestedKeyframe ? 30000 : std::min(15000, 1000000 / enc->fps));
 
     for (int iter = 0; iter < 8 && !gotEncodedSample; ++iter) {
         if (enc->isAsync && enc->eventGen) {
@@ -1217,7 +1325,7 @@ OPENUU_MEDIA_API int32_t openuu_encoder_encode_bgra(
                 enc->pendingAsyncOutputs--;
                 hasOutput = true;
             } else {
-                for (int waitIdx = 0; waitIdx < maxWaitMs; ++waitIdx) {
+                do {
                     ComPtr<IMFMediaEvent> ev;
                     if (SUCCEEDED(enc->eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev)) && ev) {
                         MediaEventType met = MEUnknown;
@@ -1226,11 +1334,18 @@ OPENUU_MEDIA_API int32_t openuu_encoder_encode_bgra(
                             hasOutput = true;
                             break;
                         }
+                        if (met == MEError) return -5;
+                        continue;
                     }
-                    // Continue waiting even on iter > 0 right after MF_E_TRANSFORM_STREAM_CHANGE so Frame #0's
-                    // IDR sample is returned immediately rather than spilling into Frame #1!
-                    Sleep(1);
-                }
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -5000; // Relative 0.5 ms, in 100 ns units.
+                    if (enc->outputPollTimer &&
+                        SetWaitableTimer(enc->outputPollTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(enc->outputPollTimer, 2);
+                    } else {
+                        Sleep(1);
+                    }
+                } while (Clock::now() < deadline);
             }
             if (!hasOutput) break;
         }
@@ -1241,7 +1356,11 @@ OPENUU_MEDIA_API int32_t openuu_encoder_encode_bgra(
         if (!enc->providesOutputSamples) {
             if (FAILED(MFCreateSample(&allocatedSample))) break;
             ComPtr<IMFMediaBuffer> outMem;
-            if (FAILED(MFCreateMemoryBuffer(enc->outputSampleSize, &outMem))) break;
+            // Allow bursts when a high bitrate is requested at a low frame rate.
+            // The transform's cbSize is a minimum, including after a type change.
+            const DWORD twoFrames = static_cast<DWORD>(
+                (2LL * enc->bitrate + 8 * enc->fps - 1) / (8 * enc->fps));
+            if (FAILED(MFCreateMemoryBuffer(std::max(enc->outputSampleSize, twoFrames), &outMem))) return -2;
             allocatedSample->AddBuffer(outMem.Get());
             outData.pSample = allocatedSample.Get();
         }
@@ -1358,7 +1477,7 @@ OPENUU_MEDIA_API int32_t openuu_encoder_encode_bgra(
     int32_t writePos = 0;
 
     auto appendBytes = [&](const uint8_t *src, size_t len) -> bool {
-        if (writePos + static_cast<int32_t>(len) > out_buf_capacity) return false;
+        if (len > static_cast<size_t>(out_buf_capacity - writePos)) return false;
         std::memcpy(out_buf + writePos, src, len);
         writePos += static_cast<int32_t>(len);
         return true;

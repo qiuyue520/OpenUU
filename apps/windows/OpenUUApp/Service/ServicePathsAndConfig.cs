@@ -114,7 +114,7 @@ public static class OpenUUServiceConstants
 
                 if (root.TryGetProperty("HostPin", out var hp) && hp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(hp.GetString()))
                     cfg.HostPin = hp.GetString()!.Trim();
-                if (root.TryGetProperty("TargetFps", out var fps) && fps.TryGetInt32(out int f) && f is 30 or 45 or 60)
+                if (root.TryGetProperty("TargetFps", out var fps) && fps.TryGetInt32(out int f) && StreamFrameRateOptions.IsSupported(f))
                     cfg.TargetFps = f;
                 if (root.TryGetProperty("DynamicRes", out var dr) && (dr.ValueKind == JsonValueKind.True || dr.ValueKind == JsonValueKind.False))
                     cfg.DynamicResolutionBoost = dr.GetBoolean();
@@ -122,6 +122,10 @@ public static class OpenUUServiceConstants
                     cfg.RemoteAudioEnabled = ra.GetBoolean();
                 if (root.TryGetProperty("MuteHostAudio", out var ma) && (ma.ValueKind == JsonValueKind.True || ma.ValueKind == JsonValueKind.False))
                     cfg.MuteHostAudioDuringRemote = ma.GetBoolean();
+                if (root.TryGetProperty("AllowPrivacyScreen", out var allow) && allow.ValueKind == JsonValueKind.True)
+                    cfg.AllowPrivacyScreen = true;
+                if (root.TryGetProperty("PrivacyScreenMessage", out var message) && message.ValueKind == JsonValueKind.String)
+                    cfg.PrivacyScreenMessage = ServiceHostConfigModel.NormalizePrivacyMessage(message.GetString());
                 if (root.TryGetProperty("ClipboardSync", out var cs) && (cs.ValueKind == JsonValueKind.True || cs.ValueKind == JsonValueKind.False))
                     cfg.ClipboardSyncEnabled = cs.GetBoolean();
                 if (root.TryGetProperty("NotificationSync", out var ns) && (ns.ValueKind == JsonValueKind.True || ns.ValueKind == JsonValueKind.False))
@@ -167,6 +171,8 @@ public sealed class ServiceHostConfigModel
     public bool DynamicResolutionBoost { get; set; } = true;
     public bool RemoteAudioEnabled { get; set; } = true;
     public bool MuteHostAudioDuringRemote { get; set; } = true;
+    public bool AllowPrivacyScreen { get; set; }
+    public string PrivacyScreenMessage { get; set; } = "";
     public bool ClipboardSyncEnabled { get; set; } = true;
     public bool NotificationSyncEnabled { get; set; } = true;
     public bool SilentClickMode { get; set; } = true;
@@ -174,6 +180,24 @@ public sealed class ServiceHostConfigModel
     public bool PreventDisplaySleep { get; set; } = true;
     public string AppLanguage { get; set; } = "system";
     public WanConfigModel? WanConfig { get; set; }
+
+    public const int PrivacyMessageMaxLength = 80;
+
+    // Treat the optional local message as one line of plain text, including when read from IPC.
+    internal static string NormalizePrivacyMessage(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var result = new StringBuilder(PrivacyMessageMaxLength);
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (result.Length + rune.Utf16SequenceLength > PrivacyMessageMaxLength) break;
+            if (Rune.IsControl(rune) || rune.Value is 0x2028 or 0x2029)
+                result.Append(' ');
+            else
+                result.Append(rune.ToString());
+        }
+        return result.ToString().Trim();
+    }
 }
 
 public static class ServiceHostConfigStore
@@ -199,13 +223,14 @@ public static class ServiceHostConfigStore
         {
         }
 
+        cfg.PrivacyScreenMessage = ServiceHostConfigModel.NormalizePrivacyMessage(cfg.PrivacyScreenMessage);
         if (string.IsNullOrWhiteSpace(cfg.HostPin))
         {
             cfg.HostPin = Random.Shared.Next(0, 1_000_000).ToString("D6");
             Save(path, cfg);
         }
         if (cfg.HostPort == 0) cfg.HostPort = 39481;
-        if (cfg.TargetFps is not (30 or 45 or 60)) cfg.TargetFps = 45;
+        if (!StreamFrameRateOptions.IsSupported(cfg.TargetFps)) cfg.TargetFps = 45;
         return cfg;
     }
 
@@ -235,6 +260,8 @@ public sealed class ServiceHostConfigPatch
     [JsonPropertyName("dynamic_res")] public bool? DynamicResolutionBoost { get; set; }
     [JsonPropertyName("remote_audio")] public bool? RemoteAudioEnabled { get; set; }
     [JsonPropertyName("mute_host_audio")] public bool? MuteHostAudioDuringRemote { get; set; }
+    [JsonPropertyName("allow_privacy_screen")] public bool? AllowPrivacyScreen { get; set; }
+    [JsonPropertyName("privacy_screen_message")] public string? PrivacyScreenMessage { get; set; }
     [JsonPropertyName("clipboard_sync")] public bool? ClipboardSyncEnabled { get; set; }
     [JsonPropertyName("notification_sync")] public bool? NotificationSyncEnabled { get; set; }
     [JsonPropertyName("silent_click")] public bool? SilentClickMode { get; set; }
@@ -262,6 +289,8 @@ public sealed class ServiceHostStatusDto
     [JsonPropertyName("host_port")] public ushort HostPort { get; set; } = 39481;
     [JsonPropertyName("host_pin")] public string HostPin { get; set; } = "";
     [JsonPropertyName("auto_start_host")] public bool AutoStartHost { get; set; } = true;
+    [JsonPropertyName("allow_privacy_screen")] public bool? AllowPrivacyScreen { get; set; }
+    [JsonPropertyName("privacy_screen_message")] public string? PrivacyScreenMessage { get; set; }
     [JsonPropertyName("device_code")] public string DeviceCode { get; set; } = "";
     [JsonPropertyName("formatted_code")] public string FormattedCode { get; set; } = "--- --- ---";
     [JsonPropertyName("host_ticket")] public string HostTicket { get; set; } = "";

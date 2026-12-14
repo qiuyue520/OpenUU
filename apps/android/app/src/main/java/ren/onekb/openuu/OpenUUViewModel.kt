@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.TrafficStats
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -23,6 +24,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +42,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 enum class MainTab(private val labelKey: String) {
@@ -90,14 +93,17 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     @Volatile
     private var activeWindowIdAtomic: Int = 0
 
-    @Volatile
-    private var dragTargetWindowId: Int = 0
+    private data class HeldMouse(
+        val windowId: Int, val relX: Float, val relY: Float,
+        val button: Int, val clickCount: Int, var x: Float, var y: Float
+    )
+    private var heldMouse: HeldMouse? = null
 
+    private class SessionTraffic(val uidBaseline: Long?) {
+        val mediaBytes = AtomicLong()
+    }
     @Volatile
-    private var dragTargetRelX: Float = 0f
-
-    @Volatile
-    private var dragTargetRelY: Float = 0f
+    private var traffic: SessionTraffic? = null
 
     @Volatile
     private var e2eConfig: E2EConfig? = null
@@ -128,6 +134,13 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private val _connectionPhase = MutableStateFlow<ConnectionPhase>(ConnectionPhase.Idle)
     val connectionPhase: StateFlow<ConnectionPhase> = _connectionPhase.asStateFlow()
+
+    private val _privacyScreen = MutableStateFlow<ControlEvent.HostScreenPowerState?>(null)
+    val privacyScreen: StateFlow<ControlEvent.HostScreenPowerState?> = _privacyScreen.asStateFlow()
+    private val _privacyPending = MutableStateFlow(false)
+    val privacyPending: StateFlow<Boolean> = _privacyPending.asStateFlow()
+    private var privacyTarget: Boolean? = null
+    private var privacyTimeout: Job? = null
 
     private val _statusMessage = MutableStateFlow(L10n.t("vm.disconnected"))
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
@@ -201,7 +214,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     val muteHostAudio: StateFlow<Boolean> = _muteHostAudio.asStateFlow()
 
     private val _touchMode = MutableStateFlow(
-        TouchMode.fromPref(audioPrefs.getString("default_touch_mode", TouchMode.SNUG_TOUCH.prefValue))
+        TouchMode.fromPref(audioPrefs.getString("default_touch_mode", TouchMode.DIRECT_TOUCH.prefValue))
     )
     val touchMode: StateFlow<TouchMode> = _touchMode.asStateFlow()
 
@@ -284,6 +297,11 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     private val _manualFullscreen = MutableStateFlow(false)
     val manualFullscreen: StateFlow<Boolean> = _manualFullscreen.asStateFlow()
 
+    private val _autoOpenFullDesktop = MutableStateFlow(
+        audioPrefs.getBoolean("auto_open_full_desktop", true)
+    )
+    val autoOpenFullDesktop: StateFlow<Boolean> = _autoOpenFullDesktop.asStateFlow()
+
     private val _videoFitMode = MutableStateFlow(VideoFitMode.FIT)
     val videoFitMode: StateFlow<VideoFitMode> = _videoFitMode.asStateFlow()
 
@@ -291,6 +309,18 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         StreamQualityPreset.fromPref(audioPrefs.getString("stream_quality_preset", "auto"))
     )
     val streamQualityPreset: StateFlow<StreamQualityPreset> = _streamQualityPreset.asStateFlow()
+    private val _streamFrameRate = MutableStateFlow(
+        StreamFrameRate.fromPref(audioPrefs.getInt("stream_max_fps", StreamFrameRate.FPS_60.fps))
+    )
+    val streamFrameRate: StateFlow<StreamFrameRate> = _streamFrameRate.asStateFlow()
+    private val _streamCustomBitrateKbps = MutableStateFlow(
+        audioPrefs.getInt("stream_custom_bitrate_kbps", 12_000).coerceIn(1_000, OpenUUConstants.MAX_STREAM_KBPS)
+    )
+    val streamCustomBitrateKbps: StateFlow<Int> = _streamCustomBitrateKbps.asStateFlow()
+    private val _streamCustomBitrateEnabled = MutableStateFlow(
+        audioPrefs.getBoolean("stream_custom_bitrate_enabled", false)
+    )
+    val streamCustomBitrateEnabled: StateFlow<Boolean> = _streamCustomBitrateEnabled.asStateFlow()
     private var lastSentStreamQuality: ResolvedStreamQuality? = null
 
     private val _cursorPos = MutableStateFlow(Offset(0.5f, 0.5f))
@@ -858,6 +888,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun selectTab(tab: MainTab) {
+        if (tab != MainTab.REMOTE) releaseHeldMouse()
         _selectedTab.value = tab
     }
 
@@ -868,10 +899,54 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         _deviceBook.value = deviceBookRepo.syncFromTrustedPeers(snap.trustedPeers)
     }
 
+    private fun uidTrafficBytes(): Long? = runCatching {
+        val uid = android.os.Process.myUid()
+        val rx = TrafficStats.getUidRxBytes(uid)
+        val tx = TrafficStats.getUidTxBytes(uid)
+        if (rx < 0L || tx < 0L) null else rx + tx
+    }.getOrNull()
+
+    /** True means the estimate includes all app UID traffic. False counts only received media payloads. */
+    fun sessionTraffic(): Pair<Long, Boolean> {
+        val session = traffic ?: return 0L to false
+        val baseline = session.uidBaseline
+        if (baseline != null) {
+            val current = uidTrafficBytes()
+            if (current != null && current >= baseline) return (current - baseline) to true
+        }
+        return session.mediaBytes.get() to false
+    }
+
+    private fun finishPrivacyRequest(failed: Boolean = false) {
+        privacyTimeout?.cancel()
+        privacyTimeout = null
+        privacyTarget = null
+        if (failed) _privacyScreen.value = _privacyScreen.value?.copy(statusHint = "privacy.failed")
+        _privacyPending.value = false
+    }
+
+    fun requestPrivacyScreen(enabled: Boolean) {
+        val state = _privacyScreen.value ?: return
+        val handle = runtimeHandle
+        if (handle == 0L || !_connectionPhase.value.isConnected || _privacyPending.value ||
+            !state.statusHint.startsWith("privacy.") || !state.supported || !state.allowedByHost
+        ) return
+        privacyTarget = enabled
+        _privacyPending.value = true
+        privacyTimeout = viewModelScope.launch {
+            delay(4_000L)
+            finishPrivacyRequest(failed = true)
+        }
+        val sent = runCatching {
+            OpenUUNativeBridge.nativeSendHostScreenPowerReq(handle, enabled) == 0
+        }.getOrDefault(false)
+        if (!sent) finishPrivacyRequest(failed = true)
+    }
+
     fun connectSmart(target: String, defaultPort: Int = OpenUUConstants.DEFAULT_PORT, pin: String = "") {
         val cleanTarget = DeviceBookRepository.sanitizeTargetForUse(target)
         if (cleanTarget.isEmpty() || runtimeHandle == 0L) return
-        clearWindowTrackingState()
+        resetConnectionTracking()
         val msg = L10n.t("vm.connecting_to", cleanTarget)
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
         _statusMessage.value = msg
@@ -887,7 +962,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     fun connectDirect(hostIp: String, port: Int, pin: String) {
         val cleanIp = hostIp.trim()
         if (cleanIp.isEmpty() || runtimeHandle == 0L) return
-        clearWindowTrackingState()
+        resetConnectionTracking()
         val msg = L10n.t("vm.connecting_to", "$cleanIp:$port")
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
         _statusMessage.value = msg
@@ -906,6 +981,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun disconnect() {
+        releaseHeldMouse()
         if (runtimeHandle != 0L) {
             OpenUUNativeBridge.nativeDisconnect(runtimeHandle)
         }
@@ -915,7 +991,11 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         appendLog(L10n.t("vm.log_user_disc"))
     }
 
-    private fun clearWindowTrackingState() {
+    private fun resetConnectionTracking() {
+        releaseHeldMouse()
+        finishPrivacyRequest()
+        _privacyScreen.value = null
+        traffic = null
         knownNormalWindowIds.clear()
         hadPriorTopology = false
         userPausedAtLauncher = false
@@ -927,9 +1007,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         synchronized(pendingFramesLock) {
             pendingWindowFrames.clear()
         }
-        dragTargetWindowId = 0
-        dragTargetRelX = 0f
-        dragTargetRelY = 0f
     }
 
     private fun bufferPendingWindowFrame(
@@ -1047,8 +1124,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private fun resetSessionState() {
         audioPlayer.stop()
+        resetConnectionTracking()
         activeWindowIdAtomic = 0
-        clearWindowTrackingState()
         releaseAllPopoverDecoders()
         _selectedWindowId.value = 0
         _remoteApps.value = emptyList()
@@ -1192,7 +1269,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
             windowHistory.remove(prev)
             windowHistory.addLast(prev)
         }
-        dragTargetWindowId = 0
+        releaseHeldMouse()
         activeWindowIdAtomic = windowId
         _selectedWindowId.value = windowId
         _showAppLauncher.value = false
@@ -1211,6 +1288,10 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     fun enterRemoteWorkspace() {
         _selectedTab.value = MainTab.REMOTE
+        if (_autoOpenFullDesktop.value && _selectedWindowId.value == 0) {
+            openFullDesktop()
+            return
+        }
         if (_selectedWindowId.value == 0 && _normalWindows.value.isNotEmpty()) {
             userPausedAtLauncher = false
             val normals = _normalWindows.value
@@ -1236,7 +1317,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
             val match = normals.firstOrNull { it.windowId == prevId && it.windowId != cur }
             if (match != null) {
                 userPausedAtLauncher = false
-                dragTargetWindowId = 0
+                releaseHeldMouse()
                 activeWindowIdAtomic = match.windowId
                 _selectedWindowId.value = match.windowId
                 _showAppLauncher.value = false
@@ -1271,7 +1352,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         }
         userPausedAtLauncher = true
         pendingFullDesktopSelect = false
-        dragTargetWindowId = 0
+        releaseHeldMouse()
         activeWindowIdAtomic = 0
         _selectedWindowId.value = 0
         _showAppLauncher.value = true
@@ -1293,6 +1374,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     fun closeRemoteWindowTab(windowId: Int) {
         if (runtimeHandle == 0L || windowId == 0) return
+        if (activeWindowIdAtomic == windowId || heldMouse?.windowId == windowId) releaseHeldMouse()
         OpenUUNativeBridge.nativeSendKeyEvent(
             runtimeHandle,
             windowId,
@@ -1314,6 +1396,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     fun stopRemoteWindow(windowId: Int) {
         if (runtimeHandle == 0L) return
+        if (activeWindowIdAtomic == windowId || heldMouse?.windowId == windowId) releaseHeldMouse()
         OpenUUNativeBridge.nativeStopRemoteSession(runtimeHandle, windowId)
         knownNormalWindowIds.remove(windowId)
         windowHistory.remove(windowId)
@@ -1323,7 +1406,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         _remoteWindows.value = remaining
         val remainingNormals = remaining.filter { it.kind != 2 }
         if (activeWindowIdAtomic == windowId) {
-            dragTargetWindowId = 0
             var next = 0
             while (windowHistory.isNotEmpty()) {
                 val candidate = windowHistory.removeLast()
@@ -1740,6 +1822,23 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         _manualFullscreen.value = enabled
     }
 
+    fun setAutoDesktopImmersiveFullscreen(enabled: Boolean) {
+        _manualFullscreen.value = enabled && _autoOpenFullDesktop.value &&
+            _connectionPhase.value.isConnected
+    }
+
+    fun setAutoOpenFullDesktop(enabled: Boolean) {
+        _autoOpenFullDesktop.value = enabled
+        audioPrefs.edit().putBoolean("auto_open_full_desktop", enabled).apply()
+        if (enabled && _connectionPhase.value.isConnected && _selectedWindowId.value == 0 &&
+            !isRemoteAndroidHost() &&
+            _remoteWindows.value.any { it.windowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID }
+        ) {
+            userPausedAtLauncher = false
+            openFullDesktop()
+        }
+    }
+
     fun toggleManualFullscreen() {
         _manualFullscreen.value = !_manualFullscreen.value
     }
@@ -1759,7 +1858,34 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     fun setStreamQualityPreset(preset: StreamQualityPreset) {
         _streamQualityPreset.value = preset
         audioPrefs.edit().putString("stream_quality_preset", preset.prefValue).apply()
+        if (_streamCustomBitrateEnabled.value) {
+            _streamCustomBitrateEnabled.value = false
+            audioPrefs.edit().putBoolean("stream_custom_bitrate_enabled", false).apply()
+        }
         syncStreamQualityToHost(force = true)
+    }
+
+    fun setStreamFrameRate(frameRate: StreamFrameRate) {
+        if (_streamFrameRate.value == frameRate) return
+        _streamFrameRate.value = frameRate
+        videoDecoder.setDisplayFrameRate(frameRate.fps)
+        audioPrefs.edit().putInt("stream_max_fps", frameRate.fps).apply()
+        syncStreamQualityToHost(force = true)
+    }
+
+    fun setStreamCustomBitrateEnabled(enabled: Boolean) {
+        if (_streamCustomBitrateEnabled.value == enabled) return
+        _streamCustomBitrateEnabled.value = enabled
+        audioPrefs.edit().putBoolean("stream_custom_bitrate_enabled", enabled).apply()
+        syncStreamQualityToHost(force = true)
+    }
+
+    fun setStreamCustomBitrateKbps(bitrateKbps: Int) {
+        val normalized = bitrateKbps.coerceIn(1_000, OpenUUConstants.MAX_STREAM_KBPS)
+        if (_streamCustomBitrateKbps.value == normalized) return
+        _streamCustomBitrateKbps.value = normalized
+        audioPrefs.edit().putInt("stream_custom_bitrate_kbps", normalized).apply()
+        if (_streamCustomBitrateEnabled.value) syncStreamQualityToHost(force = true)
     }
 
     fun syncStreamQualityToHost(force: Boolean = false) {
@@ -1767,7 +1893,9 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         if (handle == 0L || !_connectionPhase.value.isConnected) return
         val resolved = _streamQualityPreset.value.resolveForLink(
             linkMode = _linkMode.value,
-            rttMs = _linkRttMs.value
+            rttMs = _linkRttMs.value,
+            maxFps = _streamFrameRate.value.fps,
+            customBitrateKbps = if (_streamCustomBitrateEnabled.value) _streamCustomBitrateKbps.value else 0
         )
         if (!force && resolved == lastSentStreamQuality) return
         lastSentStreamQuality = resolved
@@ -1781,7 +1909,9 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
             false
         )
         appendLog(
-            L10n.t("vm.log_quality_synced", _streamQualityPreset.value.shortLabel) +
+            L10n.t("vm.log_quality_synced", if (_streamCustomBitrateEnabled.value) {
+                L10n.t("quality.custom_bitrate")
+            } else _streamQualityPreset.value.shortLabel) +
                 "(${resolved.maxLongEdge}P · ${resolved.maxFps}fps · ${resolved.maxBitrateKbps}kbps)"
         )
     }
@@ -1806,6 +1936,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun attachVideoSurface(surface: Surface?) {
+        if (surface != null) videoDecoder.setDisplayFrameRate(_streamFrameRate.value.fps)
         videoDecoder.attachSurface(surface)
     }
 
@@ -1821,6 +1952,40 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         return w to h
     }
 
+    // Release at the most recent target-local coordinates, even if the window
+    // has already disappeared from the newest topology or the video has resized.
+    private fun releaseHeldMouse() {
+        val held = heldMouse ?: return
+        heldMouse = null
+        val handle = runtimeHandle
+        if (handle != 0L) {
+            OpenUUNativeBridge.nativeSendMouseEvent(
+                handle, held.windowId, held.x, held.y, 2, held.button, held.clickCount, _stickyModifiers.value
+            )
+        }
+    }
+
+    private fun sendTargetMouse(
+        windowId: Int, x: Float, y: Float, eventType: Int, button: Int, clickCount: Int,
+        modifiers: Int, relX: Float = 0f, relY: Float = 0f
+    ) {
+        val handle = runtimeHandle
+        if (handle == 0L || windowId == 0) return
+        val held = heldMouse
+        when (eventType) {
+            1 -> {
+                releaseHeldMouse()
+                heldMouse = HeldMouse(windowId, relX, relY, button, clickCount, x, y)
+            }
+            2 -> if (held != null && held.windowId == windowId && held.button == button) heldMouse = null
+            3 -> if (held != null && held.windowId == windowId && held.button == button) {
+                held.x = x
+                held.y = y
+            }
+        }
+        OpenUUNativeBridge.nativeSendMouseEvent(handle, windowId, x, y, eventType, button, clickCount, modifiers)
+    }
+
     fun sendPopoverMouseDirect(
         popoverWindowId: Int,
         lx: Float,
@@ -1831,26 +1996,9 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         button: Int,
         clickCount: Int
     ) {
-        if (runtimeHandle == 0L || popoverWindowId == 0) return
-        val mods = _stickyModifiers.value
-        if (eventType == 1) {
-            dragTargetWindowId = popoverWindowId
-            dragTargetRelX = effectiveRelX
-            dragTargetRelY = effectiveRelY
-        } else if (eventType == 2 && dragTargetWindowId == popoverWindowId) {
-            dragTargetWindowId = 0
-            dragTargetRelX = 0f
-            dragTargetRelY = 0f
-        }
-        OpenUUNativeBridge.nativeSendMouseEvent(
-            runtimeHandle,
-            popoverWindowId,
-            lx,
-            ly,
-            eventType,
-            button,
-            clickCount,
-            mods
+        sendTargetMouse(
+            popoverWindowId, lx, ly, eventType, button, clickCount,
+            _stickyModifiers.value, effectiveRelX, effectiveRelY
         )
     }
 
@@ -1895,27 +2043,13 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         val mods = _stickyModifiers.value
 
         // Keep MOUSE_DRAG (3) and MOUSE_UP (2) routed to the same target window that received MOUSE_DOWN (1)
-        if ((eventType == 3 || eventType == 2) && dragTargetWindowId != 0) {
-            val targetId = dragTargetWindowId
-            val (lx, ly) = when {
-                targetId != activeWindowIdAtomic -> (rawPx - dragTargetRelX) to (rawPy - dragTargetRelY)
-                else -> px to py
-            }
-            if (eventType == 2) {
-                dragTargetWindowId = 0
-                dragTargetRelX = 0f
-                dragTargetRelY = 0f
-            }
-            OpenUUNativeBridge.nativeSendMouseEvent(
-                runtimeHandle,
-                targetId,
-                lx,
-                ly,
-                eventType,
-                button,
-                clickCount,
-                mods
-            )
+        val held = heldMouse
+        if (eventType == 3 || eventType == 2) {
+            // A disposed gesture may finish after a window switch already sent UP.
+            if (held == null || held.button != button) return
+            val lx = if (held.windowId == activeWindowIdAtomic) px else rawPx - held.relX
+            val ly = if (held.windowId == activeWindowIdAtomic) py else rawPy - held.relY
+            sendTargetMouse(held.windowId, lx, ly, eventType, button, clickCount, mods)
             return
         }
 
@@ -1928,29 +2062,13 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         if (hitPopover != null) {
             val lx = rawPx - hitPopover.relX
             val ly = rawPy - hitPopover.relY
-            if (eventType == 1) {
-                dragTargetWindowId = hitPopover.windowId
-                dragTargetRelX = hitPopover.relX
-                dragTargetRelY = hitPopover.relY
-            }
-            OpenUUNativeBridge.nativeSendMouseEvent(
-                runtimeHandle,
-                hitPopover.windowId,
-                lx,
-                ly,
-                eventType,
-                button,
-                clickCount,
-                mods
+            sendTargetMouse(
+                hitPopover.windowId, lx, ly, eventType, button, clickCount,
+                mods, hitPopover.relX, hitPopover.relY
             )
             return
         }
 
-        if (eventType == 1) {
-            dragTargetWindowId = activeWindowIdAtomic
-            dragTargetRelX = 0f
-            dragTargetRelY = 0f
-        }
         sendMouseLogical(px, py, eventType, button, clickCount, mods)
     }
 
@@ -1962,18 +2080,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         clickCount: Int,
         modifiers: Int = _stickyModifiers.value
     ) {
-        val winId = activeWindowIdAtomic
-        if (runtimeHandle == 0L || winId == 0) return
-        OpenUUNativeBridge.nativeSendMouseEvent(
-            runtimeHandle,
-            winId,
-            x,
-            y,
-            eventType,
-            button,
-            clickCount,
-            modifiers
-        )
+        sendTargetMouse(activeWindowIdAtomic, x, y, eventType, button, clickCount, modifiers)
     }
 
     fun sendScrollNormalized(
@@ -2041,6 +2148,22 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
             scrollPhase,
             momentumPhase
         )
+    }
+
+    internal fun pressDockKey(key: DockKey, isRepeat: Boolean) {
+        val code = key.code
+        if (code == null) {
+            toggleStickyModifier(key.modifiers)
+            return
+        }
+        val handle = runtimeHandle
+        val winId = activeWindowIdAtomic
+        if (handle == 0L || winId == 0) return
+        val mods = if (key.modifiers != 0 || code == MacKeyCodes.LEFT_COMMAND) key.modifiers else _stickyModifiers.value
+        clearStickyModifiers()
+        dispatchDockTap(_remotePeerOs.value, code, mods, isRepeat) { kc, down, repeat, flags ->
+            OpenUUNativeBridge.nativeSendKeyEvent(handle, winId, kc, down, repeat, flags)
+        }
     }
 
     fun sendKeyTap(keyCode: Int, explicitModifiers: Int? = null, isRepeat: Boolean = false) {
@@ -2369,6 +2492,20 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         val evt = ControlEvent.parse(json)
         viewModelScope.launch(Dispatchers.Main.immediate) {
             when (evt) {
+                is ControlEvent.HostScreenPowerState -> {
+                    // Other host implementations use the same message for physical
+                    // monitor power. Never present those as Windows privacy mode.
+                    if (evt.statusHint.startsWith("privacy.") &&
+                        (_connectionPhase.value.isConnected || _connectionPhase.value.isConnecting)
+                    ) {
+                        _privacyScreen.value = evt
+                        val target = privacyTarget
+                        if (target != null) {
+                            val failed = !evt.supported || !evt.allowedByHost || evt.statusHint == "privacy.failed"
+                            if (failed || evt.screenOffActive == target) finishPrivacyRequest(failed)
+                        }
+                    }
+                }
                 is ControlEvent.LinkQuality -> {
                     val peerOs = evt.peerOs.trim().lowercase()
                     if (peerOs.isNotEmpty() && peerOs != _remotePeerOs.value) {
@@ -2378,7 +2515,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                                 TouchMode.DIRECT_TOUCH
                             } else {
                                 TouchMode.fromPref(
-                                    audioPrefs.getString("default_touch_mode", TouchMode.SNUG_TOUCH.prefValue)
+                                    audioPrefs.getString("default_touch_mode", TouchMode.DIRECT_TOUCH.prefValue)
                                 )
                             }
                         }
@@ -2424,7 +2561,12 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
                     val curSelected = _selectedWindowId.value
                     val fullDesktopItem = normals.firstOrNull { it.windowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID }
-                    if (pendingFullDesktopSelect && fullDesktopItem != null) {
+                    if (curSelected == 0 && fullDesktopItem != null && !userPausedAtLauncher &&
+                        _autoOpenFullDesktop.value && !isRemoteAndroidHost()
+                    ) {
+                        pendingFullDesktopSelect = true
+                        selectRemoteWindow(fullDesktopItem.windowId)
+                    } else if (pendingFullDesktopSelect && fullDesktopItem != null) {
                         pendingFullDesktopSelect = false
                         userPausedAtLauncher = false
                         if (curSelected != 0 && curSelected != fullDesktopItem.windowId && normals.any { it.windowId == curSelected }) {
@@ -2450,6 +2592,10 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                             }
                         }
                         _proactiveTabRevealTick.value = _proactiveTabRevealTick.value + 1L
+                    } else if (normals.isNotEmpty() && fullDesktopItem != null && curSelected == 0 &&
+                        _autoOpenFullDesktop.value && !userPausedAtLauncher
+                    ) {
+                        selectRemoteWindow(fullDesktopItem.windowId)
                     } else if (normals.isNotEmpty() && ((curSelected == 0 && !userPausedAtLauncher) || (curSelected != 0 && normals.none { it.windowId == curSelected }))) {
                         var fallback: WindowTopologyItem? = null
                         while (windowHistory.isNotEmpty()) {
@@ -2464,6 +2610,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         selectRemoteWindow(chosen.windowId)
                     } else if (normals.isEmpty() && curSelected != 0) {
                         userPausedAtLauncher = false
+                        releaseHeldMouse()
                         activeWindowIdAtomic = 0
                         _selectedWindowId.value = 0
                         _showAppLauncher.value = true
@@ -2518,6 +2665,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         height: Int,
         data: ByteArray
     ) {
+        traffic?.mediaBytes?.addAndGet(data.size.toLong())
         var active = activeWindowIdAtomic
         val isPopover = popoverDecoders.containsKey(windowId) ||
             _remoteWindows.value.any { it.windowId == windowId && it.kind == 2 }
@@ -2553,6 +2701,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         timestampUs: Long,
         data: ByteArray
     ) {
+        traffic?.mediaBytes?.addAndGet(data.size.toLong())
         if (!_remoteAudioEnabled.value) return
         audioPlayer.submitFrame(codec, flags, channels, sampleRate, timestampUs, data)
     }
@@ -2569,6 +2718,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         .substringBefore(" (")
                         .trim()
                         .ifEmpty { "Mac" }
+                    if (traffic == null) traffic = SessionTraffic(uidTrafficBytes())
                     _connectionPhase.value = ConnectionPhase.Connected(hostName)
                     audioPlayer.setMuted(!_remoteAudioEnabled.value)
                     if (runtimeHandle != 0L) {
@@ -2653,6 +2803,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onCleared() {
+        releaseHeldMouse()
         super.onCleared()
         runCatching {
             clipboardManager?.removePrimaryClipChangedListener(clipboardListener)

@@ -56,6 +56,24 @@ public static class SidebarTabExtensions
     };
 }
 
+public static class StreamFrameRateOptions
+{
+    public static readonly int[] Values = [30, 45, 60, 90, 120, 144];
+    public static bool IsSupported(int fps) => fps is 30 or 45 or 60 or 90 or 120 or 144;
+}
+
+public static class StreamBitrateOptions
+{
+    public const int MaxMbps = 500;
+
+    // Zero returns to the last preset. All custom limits are sent in kbps.
+    public static int NormalizeKbps(int kbps) =>
+        kbps <= 0 ? 0 : Math.Clamp(kbps, 1_000, MaxMbps * 1_000);
+
+    public static bool TryParseMbps(string text, out int mbps) =>
+        int.TryParse(text, out mbps) && mbps is >= 1 and <= MaxMbps;
+}
+
 public enum StreamNetworkTier
 {
     Lan,

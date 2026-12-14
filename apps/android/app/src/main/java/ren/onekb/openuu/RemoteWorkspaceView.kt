@@ -41,6 +41,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -126,7 +127,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.Job
@@ -164,6 +164,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -255,7 +260,11 @@ fun RemoteWorkspaceView(
     val currentFontZoomOffset by viewModel.currentFontZoomOffset.collectAsState()
     val videoFitMode by viewModel.videoFitMode.collectAsState()
     val streamQualityPreset by viewModel.streamQualityPreset.collectAsState()
+    val streamFrameRate by viewModel.streamFrameRate.collectAsState()
+    val streamCustomBitrateEnabled by viewModel.streamCustomBitrateEnabled.collectAsState()
+    val streamCustomBitrateKbps by viewModel.streamCustomBitrateKbps.collectAsState()
     val manualFullscreen by viewModel.manualFullscreen.collectAsState()
+    val autoOpenFullDesktop by viewModel.autoOpenFullDesktop.collectAsState()
     val cursorPos by viewModel.cursorPos.collectAsState()
     val cursorKind by viewModel.cursorKind.collectAsState()
     val stickyModifiers by viewModel.stickyModifiers.collectAsState()
@@ -263,10 +272,14 @@ fun RemoteWorkspaceView(
 
     val hostName = (connectionPhase as? ConnectionPhase.Connected)?.hostName ?: "Mac"
     var showKeyboardDock by remember { mutableStateOf(false) }
+    var keyboardPage by remember { mutableStateOf(KeyboardPage.FULL) }
     var imeSoftKeyboardRequested by remember { mutableStateOf(false) }
     var imeRequestSeq by remember { mutableLongStateOf(0L) }
     var imeComposingPreview by remember { mutableStateOf("") }
     var showSessionSheet by remember { mutableStateOf(false) }
+    var showQuickControls by remember(selectedWindowId, isLandscape) { mutableStateOf(false) }
+    val privacyScreen by viewModel.privacyScreen.collectAsState()
+    val privacyPending by viewModel.privacyPending.collectAsState()
     var showGestureGuide by remember { mutableStateOf(false) }
     var showLastWindowCloseSheet by remember { mutableStateOf(false) }
     var viewportLogicalSize by remember { mutableStateOf(Size(960f, 640f)) }
@@ -275,7 +288,7 @@ fun RemoteWorkspaceView(
     val configuration = LocalConfiguration.current
     val hasHardwareKeyboard = configuration.keyboard != Configuration.KEYBOARD_NOKEYS &&
         configuration.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES
-    val isModalOverlayOpen = showSessionSheet ||
+    val isModalOverlayOpen = showQuickControls || showSessionSheet ||
         showGestureGuide ||
         showLastWindowCloseSheet ||
         (showAppLauncher && selectedWindowId != 0)
@@ -292,43 +305,37 @@ fun RemoteWorkspaceView(
             imeComposingPreview = ""
         }
     }
-    LaunchedEffect(selectedWindowId) {
-        if (selectedWindowId == 0) {
-            imeSoftKeyboardRequested = false
-            sawImeVisibleForRequest = false
-            imeComposingPreview = ""
-        }
-    }
-
-    val openKeyboardAndIme: () -> Unit = {
-        showKeyboardDock = true
-        sawImeVisibleForRequest = false
-        imeSoftKeyboardRequested = true
-        imeRequestSeq++
-    }
     val closeKeyboardAndIme: () -> Unit = {
+        viewModel.clearStickyModifiers()
         imeSoftKeyboardRequested = false
         sawImeVisibleForRequest = false
         imeComposingPreview = ""
         showKeyboardDock = false
     }
+    DisposableEffect(viewModel, selectedWindowId) {
+        onDispose { viewModel.clearStickyModifiers() }
+    }
+    LaunchedEffect(selectedWindowId) {
+        if (selectedWindowId == 0) closeKeyboardAndIme()
+    }
+    fun openKeyboardPage(page: KeyboardPage) {
+        if (selectedWindowId == 0) return
+        // Allow Ctrl/Alt/Shift + F-keys across pages. Text and shortcuts start clean.
+        if (page == KeyboardPage.IME || keyboardPage == KeyboardPage.IME || page == KeyboardPage.SHORTCUTS) {
+            viewModel.clearStickyModifiers()
+        }
+        showKeyboardDock = true
+        keyboardPage = page
+        sawImeVisibleForRequest = false
+        imeComposingPreview = ""
+        imeSoftKeyboardRequested = page == KeyboardPage.IME
+        if (imeSoftKeyboardRequested) imeRequestSeq++
+    }
     val toggleKeyboardDockAndIme: () -> Unit = {
         if (!showKeyboardDock) {
-            openKeyboardAndIme()
+            openKeyboardPage(KeyboardPage.IME)
         } else {
             closeKeyboardAndIme()
-        }
-    }
-    val toggleSystemImeOnly: () -> Unit = {
-        if (isSystemImeVisible || imeSoftKeyboardRequested) {
-            imeSoftKeyboardRequested = false
-            sawImeVisibleForRequest = false
-            imeComposingPreview = ""
-        } else {
-            showKeyboardDock = true
-            sawImeVisibleForRequest = false
-            imeSoftKeyboardRequested = true
-            imeRequestSeq++
         }
     }
 
@@ -339,7 +346,7 @@ fun RemoteWorkspaceView(
     var tabStripAutoRevealed by remember { mutableStateOf(false) }
     var manualTabStripRevealed by remember(isImmersiveFullscreen) { mutableStateOf(false) }
     LaunchedEffect(proactiveTabRevealTick) {
-        if (proactiveTabRevealTick > 0L && isImmersiveFullscreen) {
+        if (proactiveTabRevealTick > 0L && isImmersiveFullscreen && !isLandscape) {
             tabStripAutoRevealed = true
             delay(4000L)
             tabStripAutoRevealed = false
@@ -378,6 +385,8 @@ fun RemoteWorkspaceView(
         showGestureToast(L10n.t("ws.toast_mode", next.label))
     }
 
+    val useSideRail = isLandscape && selectedWindowId != 0
+    val railWidth = (configuration.screenHeightDp * 0.195f).coerceIn(62f, 86f).dp
     val dockTabStrip = !isImmersiveFullscreen || pinLandscapeTabBar
     val overlayTabStripVisible = isImmersiveFullscreen && !pinLandscapeTabBar && (tabStripAutoRevealed || manualTabStripRevealed)
     val isWideWorkspaceBar = LocalConfiguration.current.screenWidthDp >= 600
@@ -410,6 +419,7 @@ fun RemoteWorkspaceView(
         when {
             showGestureGuide -> showGestureGuide = false
             showLastWindowCloseSheet -> showLastWindowCloseSheet = false
+            showQuickControls -> showQuickControls = false
             showSessionSheet -> showSessionSheet = false
             showAppLauncher && selectedWindowId != 0 -> viewModel.setShowAppLauncher(false)
             overlayTabStripVisible -> {
@@ -449,16 +459,32 @@ fun RemoteWorkspaceView(
 
     BackHandler(enabled = true, onBack = handleStepBack)
 
+    @Composable
+    fun KeyboardPanel() {
+        key(selectedWindowId) {
+            RemoteKeyboardDock(
+                peerOs = remotePeerOs,
+                page = keyboardPage,
+                imeVisible = isSystemImeVisible,
+                composingPreview = imeComposingPreview,
+                stickyModifiers = stickyModifiers,
+                onPage = ::openKeyboardPage,
+                onPress = viewModel::pressDockKey,
+                onClose = closeKeyboardAndIme
+            )
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(if (isImmersiveFullscreen) Color.Black else WsBg)
             .then(if (isImmersiveFullscreen) Modifier else Modifier.statusBarsPadding().navigationBarsPadding())
-            .imePadding()
+            .then(if (useSideRail) Modifier else Modifier.imePadding())
     ) {
         // Keep RemoteVideoCanvas in the exact same Column slot across orientation/fullscreen changes
         // so SurfaceView & hardware MediaCodec never re-initialize on rotation!
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().padding(end = if (useSideRail) railWidth else 0.dp)) {
             if (dockTabStrip) {
                 if (isWideWorkspaceBar) {
                     WindowTabStrip(
@@ -561,10 +587,11 @@ fun RemoteWorkspaceView(
                         telemetry = videoTelemetry,
                         linkBadge = linkBadge,
                         showDebugHud = showDebugHud,
+                        mousePadVisible = !showKeyboardDock && !isModalOverlayOpen,
                         transientToast = transientToast,
                         onTransientToast = ::showGestureToast,
                         onThreeFingerTap = {
-                            toggleKeyboardDockAndIme()
+                            if (showKeyboardDock) closeKeyboardAndIme() else openKeyboardPage(KeyboardPage.IME)
                             showGestureToast(if (showKeyboardDock) L10n.t("ws.toast_kbd_open") else L10n.t("ws.toast_kbd_close"))
                         },
                         onThreeFingerVerticalSwipe = {
@@ -600,20 +627,11 @@ fun RemoteWorkspaceView(
                 }
             }
 
-            AnimatedVisibility(
-                visible = selectedWindowId != 0 && showKeyboardDock,
-                enter = expandVertically(),
-                exit = shrinkVertically()
-            ) {
-                MacKeyboardAndImeDock(
-                    isImeActive = isSystemImeVisible || imeSoftKeyboardRequested,
-                    composingPreview = imeComposingPreview,
-                    stickyModifiers = stickyModifiers,
-                    onToggleModifier = { viewModel.toggleStickyModifier(it) },
-                    onSendKeyTap = { code, mods, isRepeat -> viewModel.sendKeyTap(code, mods, isRepeat) },
-                    onToggleIme = toggleSystemImeOnly,
-                    onCloseDock = closeKeyboardAndIme
-                )
+            if (!useSideRail) {
+                AnimatedVisibility(
+                    visible = selectedWindowId != 0 && showKeyboardDock,
+                    enter = expandVertically(), exit = shrinkVertically()
+                ) { KeyboardPanel() }
             }
 
             if (selectedWindowId != 0 && dockTabStrip && !isWideWorkspaceBar) {
@@ -752,45 +770,23 @@ fun RemoteWorkspaceView(
             }
         }
 
-        // Minimal Collapsed Fullscreen Edge Pill (Top-End)
-        if (isImmersiveFullscreen && !pinLandscapeTabBar && !overlayTabStripVisible) {
-            Surface(
-                color = Color(0xCC16161A),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(0.5.dp, WsBorder),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 8.dp, end = 10.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.height(28.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .clickable { manualTabStripRevealed = true }
-                            .padding(start = 10.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(WsOnline))
-                        Text(
-                            text = tr("ws.win_count", normalWindows.size),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = WsTextPrimary
-                        )
+        // The rail and keyboard occupy separate layers. Opening the keyboard
+        // must not rescale the video or request a smaller desktop from the host.
+        if (useSideRail && !showKeyboardDock && !showAppLauncher) {
+            RemoteSideRail(
+                onActions = { showQuickControls = !showQuickControls },
+                onKeyboard = { showQuickControls = false; toggleKeyboardDockAndIme() },
+                modifier = Modifier.align(Alignment.CenterEnd).width(railWidth).fillMaxHeight()
+            )
+        } else if (!useSideRail && isImmersiveFullscreen && !pinLandscapeTabBar && !overlayTabStripVisible) {
+            Surface(color = WsBarBg, shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
+                Row {
+                    IconButton(onClick = toggleKeyboardDockAndIme) {
+                        Icon(Icons.Rounded.Keyboard, tr("ws.a11y_keyboard"), tint = WsTextPrimary)
                     }
-                    Box(Modifier.width(0.5.dp).height(14.dp).background(WsBorder))
-                    Text(
-                        text = tr("ws.menu"),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = WsTextMuted,
-                        modifier = Modifier
-                            .clickable { showSessionSheet = true }
-                            .padding(start = 8.dp, end = 10.dp, top = 4.dp, bottom = 4.dp)
-                    )
+                    Text(tr("ws.menu"), color = WsTextPrimary,
+                        modifier = Modifier.clickable { showSessionSheet = true }.padding(13.dp))
                 }
             }
         }
@@ -828,6 +824,28 @@ fun RemoteWorkspaceView(
                     }
                 }
             }
+        }
+
+        if (useSideRail && showKeyboardDock) {
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().imePadding()
+                .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }) {
+                KeyboardPanel()
+            }
+        }
+        if (showQuickControls) {
+            SessionQuickControls(
+                traffic = viewModel::sessionTraffic,
+                sound = remoteAudioEnabled,
+                windows = remotePeerOs == "windows" || privacyScreen != null,
+                privacy = privacyScreen,
+                pending = privacyPending,
+                onSound = viewModel::toggleRemoteAudio,
+                onPrivacy = viewModel::requestPrivacyScreen,
+                onDisconnect = { showQuickControls = false; viewModel.disconnect() },
+                onMore = { showQuickControls = false; showSessionSheet = true },
+                onDismiss = { showQuickControls = false },
+                modifier = Modifier.matchParentSize().padding(end = if (useSideRail) railWidth else 0.dp)
+            )
         }
     }
 
@@ -973,6 +991,9 @@ fun RemoteWorkspaceView(
             isRemoteAndroidHost = remotePeerOs == "android",
             fontZoomOffset = currentFontZoomOffset,
             streamQualityPreset = streamQualityPreset,
+            streamFrameRate = streamFrameRate,
+            streamCustomBitrateEnabled = streamCustomBitrateEnabled,
+            streamCustomBitrateKbps = streamCustomBitrateKbps,
             videoTelemetry = videoTelemetry,
             videoFitMode = videoFitMode,
             zoom = zoom,
@@ -982,6 +1003,7 @@ fun RemoteWorkspaceView(
             muteHostAudio = muteHostAudio,
             isLandscape = isLandscape,
             manualFullscreen = manualFullscreen,
+            autoOpenFullDesktop = autoOpenFullDesktop,
             hasActiveWindow = selectedWindowId != 0,
             onDismiss = { showSessionSheet = false },
             onSelectTouchMode = { mode ->
@@ -1010,6 +1032,12 @@ fun RemoteWorkspaceView(
                 viewModel.setStreamQualityPreset(preset)
                 showGestureToast(L10n.t("ws.toast_quality", preset.shortLabel))
             },
+            onSelectFrameRate = { frameRate ->
+                viewModel.setStreamFrameRate(frameRate)
+                showGestureToast(L10n.t("ws.toast_fps", frameRate.fps))
+            },
+            onSetCustomBitrateEnabled = viewModel::setStreamCustomBitrateEnabled,
+            onSetCustomBitrateKbps = viewModel::setStreamCustomBitrateKbps,
             onToggleFitMode = {
                 viewModel.toggleVideoFitMode()
                 if (zoom <= 1.01f) pan = Offset.Zero
@@ -1024,6 +1052,7 @@ fun RemoteWorkspaceView(
             onToggleRemoteAudio = { viewModel.toggleRemoteAudio() },
             onToggleMuteHostAudio = { viewModel.toggleMuteHostAudio() },
             onTogglePinLandscape = { viewModel.togglePinLandscapeTabBar() },
+            onToggleAutoFullDesktop = { viewModel.setAutoOpenFullDesktop(!autoOpenFullDesktop) },
             onToggleManualFullscreen = { viewModel.toggleManualFullscreen() },
             onToggleDebugHud = { viewModel.toggleDebugHud() },
             onPickFile = { showSessionSheet = false; onPickFile() },
@@ -1673,6 +1702,9 @@ private fun SessionControlSheet(
     isRemoteAndroidHost: Boolean,
     fontZoomOffset: Int,
     streamQualityPreset: StreamQualityPreset,
+    streamFrameRate: StreamFrameRate,
+    streamCustomBitrateEnabled: Boolean,
+    streamCustomBitrateKbps: Int,
     videoTelemetry: VideoTelemetry,
     videoFitMode: VideoFitMode,
     zoom: Float,
@@ -1682,6 +1714,7 @@ private fun SessionControlSheet(
     muteHostAudio: Boolean,
     isLandscape: Boolean,
     manualFullscreen: Boolean,
+    autoOpenFullDesktop: Boolean,
     hasActiveWindow: Boolean,
     onDismiss: () -> Unit,
     onSelectTouchMode: (TouchMode) -> Unit,
@@ -1694,6 +1727,9 @@ private fun SessionControlSheet(
     onFontZoomReset: () -> Unit,
     onFontZoomIn: () -> Unit,
     onSelectQuality: (StreamQualityPreset) -> Unit,
+    onSelectFrameRate: (StreamFrameRate) -> Unit,
+    onSetCustomBitrateEnabled: (Boolean) -> Unit,
+    onSetCustomBitrateKbps: (Int) -> Unit,
     onToggleFitMode: () -> Unit,
     onZoomOut: () -> Unit,
     onZoomReset: () -> Unit,
@@ -1701,6 +1737,7 @@ private fun SessionControlSheet(
     onToggleRemoteAudio: () -> Unit,
     onToggleMuteHostAudio: () -> Unit,
     onTogglePinLandscape: () -> Unit,
+    onToggleAutoFullDesktop: () -> Unit,
     onToggleManualFullscreen: () -> Unit,
     onToggleDebugHud: () -> Unit,
     onPickFile: () -> Unit,
@@ -1816,24 +1853,54 @@ private fun SessionControlSheet(
                     }
 
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(WsBarBg)
-                            .padding(2.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(tr("quality.fps_label"), fontSize = 11.sp, color = WsTextMuted)
+                        Row(
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).background(WsBarBg).padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            StreamFrameRate.entries.forEach { frameRate ->
+                                val selected = streamFrameRate == frameRate
+                                Surface(
+                                    onClick = { onSelectFrameRate(frameRate) },
+                                    color = if (selected) WsKeycapBg else Color.Transparent,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = if (selected) BorderStroke(0.5.dp, WsPopoverBorder) else null,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "${frameRate.label} ${tr("quality.fps_unit")}",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) WsTextPrimary else WsTextMuted,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                            .clip(RoundedCornerShape(8.dp)).background(WsBarBg).padding(2.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         StreamQualityPreset.entries.forEach { preset ->
-                            val selected = streamQualityPreset == preset
+                            val selected = !streamCustomBitrateEnabled && streamQualityPreset == preset
                             Surface(
                                 onClick = { onSelectQuality(preset) },
                                 color = if (selected) WsKeycapBg else Color.Transparent,
                                 shape = RoundedCornerShape(6.dp),
                                 border = if (selected) BorderStroke(0.5.dp, WsPopoverBorder) else null,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.widthIn(min = 60.dp)
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -1848,10 +1915,16 @@ private fun SessionControlSheet(
                         }
                     }
 
-                    Text(
-                        text = streamQualityPreset.detailLabel,
-                        fontSize = 11.sp,
-                        color = WsTextMuted
+                    if (!streamCustomBitrateEnabled) {
+                        Text(streamQualityPreset.detailLabel, fontSize = 11.sp, color = WsTextMuted)
+                    }
+                    StreamBitrateControl(
+                        enabled = streamCustomBitrateEnabled,
+                        bitrateKbps = streamCustomBitrateKbps,
+                        onEnabled = onSetCustomBitrateEnabled,
+                        onBitrateKbps = onSetCustomBitrateKbps,
+                        textColor = WsTextPrimary,
+                        mutedColor = WsTextMuted
                     )
                 }
             }
@@ -2209,6 +2282,8 @@ private fun SessionControlSheet(
                     SheetSwitchRow(tr("ws.toggle_mute_host"), muteHostAudio, onToggleMuteHostAudio, enabled = remoteAudioEnabled)
                     HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
                     SheetSwitchRow(tr("ws.toggle_pin_bar"), pinLandscapeTabBar, onTogglePinLandscape)
+                    HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
+                    SheetSwitchRow(tr("ws.auto_full_desktop"), autoOpenFullDesktop, onToggleAutoFullDesktop)
                     HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
                     if (!isLandscape && hasActiveWindow) {
                         SheetSwitchRow(tr("ws.toggle_fullscreen"), manualFullscreen, onToggleManualFullscreen)
@@ -3086,6 +3161,7 @@ private fun RemoteVideoCanvas(
     telemetry: VideoTelemetry,
     linkBadge: String,
     showDebugHud: Boolean,
+    mousePadVisible: Boolean,
     transientToast: String?,
     onTransientToast: (String) -> Unit,
     onThreeFingerTap: () -> Unit,
@@ -3655,7 +3731,8 @@ private fun RemoteVideoCanvas(
             }
         }
 
-        if (touchMode == TouchMode.TRACKPAD) {
+        var mouseExpanded by remember { mutableStateOf(false) }
+        if (touchMode == TouchMode.TRACKPAD || (mousePadVisible && mouseExpanded)) {
             MacCursorOverlay(
                 cursorPos = cursorPos,
                 cursorKind = cursorKind,
@@ -3732,6 +3809,29 @@ private fun RemoteVideoCanvas(
                     Text(tr("ws.zoom_reset_btn", zoom), fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = WsTextPrimary)
                 }
             }
+        }
+
+        if (mousePadVisible) {
+            RemoteMousePad(
+                activeWindowId = activeWindowId,
+                cursorPos = cursorPos,
+                onCursorMoved = { next ->
+                    viewModel.updateCursorPos(next)
+                    autoPanForTrackpadCursor(next)
+                },
+                onMouse = { n, event, button, count ->
+                    if (viewModel.selectedWindowId.value == activeWindowId) {
+                        dispatchMouseEvent(n, event, button, count)
+                    }
+                },
+                onScroll = { n, dx, dy, phase, momentum ->
+                    if (viewModel.selectedWindowId.value == activeWindowId) {
+                        dispatchScrollEvent(n, dx, dy, phase, momentum)
+                    }
+                },
+                onExpandedChange = { mouseExpanded = it },
+                modifier = Modifier.matchParentSize()
+            )
         }
 
         if (showDebugHud) {
@@ -4762,530 +4862,163 @@ private class DirectRemoteImeEditText(context: Context) : EditText(context) {
     }
 }
 
-private enum class SimKeyPage(private val labelKey: String?) {
-    MAIN("kbd.page_main"),
-    COMBOS("kbd.page_combos"),
-    FKEYS(null);
-
-    val label: String get() = labelKey?.let { L10n.t(it) } ?: "F1-F12"
-}
-
-private data class SimComboDef(
-    val keyHint: String,
-    val subtitleKey: String,
-    val keyCode: Int,
-    val modifiers: Int
-)
-
-private val SimComboRows: List<List<SimComboDef>> = listOf(
-    listOf(
-        SimComboDef("⌘A", "kbd.select_all", MacKeyCodes.A, MacModifiers.COMMAND),
-        SimComboDef("⌘S", "kbd.save", MacKeyCodes.S, MacModifiers.COMMAND),
-        SimComboDef("⌘F", "kbd.find", MacKeyCodes.F, MacModifiers.COMMAND),
-        SimComboDef("⌘R", "kbd.refresh", MacKeyCodes.R, MacModifiers.COMMAND)
-    ),
-    listOf(
-        SimComboDef("⌘T", "kbd.new_tab", MacKeyCodes.T, MacModifiers.COMMAND),
-        SimComboDef("⌘W", "kbd.close_win", MacKeyCodes.W, MacModifiers.COMMAND),
-        SimComboDef("⌘N", "kbd.new_doc", MacKeyCodes.N, MacModifiers.COMMAND),
-        SimComboDef("⌘Space", "kbd.search", MacKeyCodes.SPACE, MacModifiers.COMMAND)
-    ),
-    listOf(
-        SimComboDef("⌘Tab", "kbd.switch_app", MacKeyCodes.TAB, MacModifiers.COMMAND),
-        SimComboDef("⌃←", "kbd.left_space", MacKeyCodes.LEFT, MacModifiers.CONTROL),
-        SimComboDef("⌃→", "kbd.right_space", MacKeyCodes.RIGHT, MacModifiers.CONTROL),
-        SimComboDef("⌃↑", "kbd.mission_ctrl", MacKeyCodes.UP, MacModifiers.CONTROL)
-    )
-)
-
 @Composable
-private fun MacKeyboardAndImeDock(
-    isImeActive: Boolean,
+private fun RemoteKeyboardDock(
+    peerOs: String,
+    page: KeyboardPage,
+    imeVisible: Boolean,
     composingPreview: String,
     stickyModifiers: Int,
-    onToggleModifier: (Int) -> Unit,
-    onSendKeyTap: (keyCode: Int, explicitModifiers: Int?, isRepeat: Boolean) -> Unit,
-    onToggleIme: () -> Unit,
-    onCloseDock: () -> Unit
+    onPage: (KeyboardPage) -> Unit,
+    onPress: (DockKey, Boolean) -> Unit,
+    onClose: () -> Unit
 ) {
-    var isExpanded by rememberSaveable { mutableStateOf(true) }
-    var activePage by rememberSaveable { mutableStateOf(SimKeyPage.MAIN) }
+    val layout = remember(peerOs) { RemoteKeyboardLayout(peerOs) }
+    var collapsed by remember(page) { mutableStateOf(false) }
+    val configuration = LocalConfiguration.current
+    val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val computer = page == KeyboardPage.FULL || page == KeyboardPage.FUNCTION
+    val ime = page == KeyboardPage.IME
 
-    Column(modifier = Modifier.fillMaxWidth().background(WsBarBg)) {
-        HorizontalDivider(thickness = 0.5.dp, color = WsDivider)
-
-        // Optional live Pinyin composition preview pill when collapsed
-        if (!isExpanded && composingPreview.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().background(Color(0xFF28292F)).navigationBarsPadding()) {
+        val wide = maxWidth >= 560.dp
+        val gap = if (wide) 4.dp else 3.dp
+        val toolbarHeight = if (landscape) (configuration.screenHeightDp / 9f).coerceIn(36f, 48f).dp else 44.dp
+        val sideWidth = if (wide) maxWidth * 0.14f else 38.dp
+        val rows = remember(layout, wide, page, collapsed, imeVisible) {
+            when {
+                // The system IME already fills the bottom of the screen. Only show the tab strip above it.
+                ime && imeVisible -> emptyList()
+                ime -> listOf(layout.compact)
+                collapsed -> listOf(layout.collapsed)
+                page == KeyboardPage.SHORTCUTS -> layout.shortcuts
+                page == KeyboardPage.FUNCTION -> layout.function
+                else -> layout.full(wide)
+            }
+        }
+        // Size both PC pages and the shortcuts grid against the available workspace. This
+        // keeps them level when switching tabs and leaves the remote desktop visible above.
+        val available = if (constraints.hasBoundedHeight) maxHeight else configuration.screenHeightDp.dp
+        val target = if (landscape) available * 0.75f else minOf(available * 0.54f, 396.dp)
+        val rowHeight = if (collapsed || ime) toolbarHeight else
+            ((target - toolbarHeight - gap * (rows.size + 1)) / rows.size).coerceAtLeast(1.dp)
+        Column {
+            if (!collapsed) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(toolbarHeight),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.width(sideWidth), contentAlignment = Alignment.Center) {
+                        if (!ime) {
+                            KeyboardBarButton(Icons.Rounded.KeyboardArrowDown, tr("kbd.a11y_collapse")) {
+                                collapsed = true
+                            }
+                        }
+                    }
+                    listOf(KeyboardPage.IME, KeyboardPage.SHORTCUTS, KeyboardPage.FULL).forEach { tab ->
+                        val active = page == tab || (tab == KeyboardPage.FULL && computer)
+                        val accent = Color(0xFF4A82F5)
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                                .semantics { selected = active }
+                                .clickable(role = Role.Tab) { onPage(tab) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(Modifier.fillMaxHeight(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = tr(tab.titleKey),
+                                    fontSize = if (wide) 16.sp else 13.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    color = if (active) accent else Color(0xFFE4E5EA),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (active) {
+                                    Box(Modifier.matchParentSize(), contentAlignment = Alignment.BottomCenter) {
+                                        Spacer(Modifier.fillMaxWidth().height(2.dp).background(accent))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Box(Modifier.width(sideWidth), contentAlignment = Alignment.Center) {
+                        KeyboardBarButton(Icons.Rounded.Close, tr("kbd.a11y_close_dock"), onClose)
+                    }
+                }
+            }
+            if (ime && composingPreview.isNotBlank() && !landscape) {
                 Text(
                     text = tr("kbd.composing", composingPreview),
-                    fontSize = 11.5.sp,
-                    color = WsOnline,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                    fontSize = 12.sp, color = WsOnline, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
-        }
-
-        if (!isExpanded) {
-            // Collapsed compact 1-row quick bar (full-width, large tap targets, no scrolling needed)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                SimKeyCap(
-                    label = "Esc",
-                    modifier = Modifier.weight(1.05f),
-                    height = 36.dp,
-                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.ESCAPE, null, rep) }
-                )
-                SimKeyCap(
-                    label = "Tab",
-                    modifier = Modifier.weight(1.05f),
-                    height = 36.dp,
-                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.TAB, null, rep) }
-                )
-                SimKeyCap(
-                    label = "⌘",
-                    active = (stickyModifiers and MacModifiers.COMMAND) != 0,
-                    modifier = Modifier.weight(0.95f),
-                    height = 36.dp,
-                    onTrigger = { onToggleModifier(MacModifiers.COMMAND) }
-                )
-                SimKeyCap(
-                    label = "⌃",
-                    active = (stickyModifiers and MacModifiers.CONTROL) != 0,
-                    modifier = Modifier.weight(0.95f),
-                    height = 36.dp,
-                    onTrigger = { onToggleModifier(MacModifiers.CONTROL) }
-                )
-                SimKeyCap(
-                    label = "⌥",
-                    active = (stickyModifiers and MacModifiers.OPTION) != 0,
-                    modifier = Modifier.weight(0.95f),
-                    height = 36.dp,
-                    onTrigger = { onToggleModifier(MacModifiers.OPTION) }
-                )
-                SimKeyCap(
-                    label = "⇧",
-                    active = (stickyModifiers and MacModifiers.SHIFT) != 0,
-                    modifier = Modifier.weight(0.95f),
-                    height = 36.dp,
-                    onTrigger = { onToggleModifier(MacModifiers.SHIFT) }
-                )
-                SimKeyCap(
-                    label = "⌫",
-                    repeatable = true,
-                    modifier = Modifier.weight(1.05f),
-                    height = 36.dp,
-                    onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DELETE, null, rep) }
-                )
-                // Toggle system soft keyboard up/down
-                Surface(
-                    onClick = onToggleIme,
-                    color = if (isImeActive) WsTextPrimary else WsElevatedBg,
-                    shape = RoundedCornerShape(7.dp),
-                    border = BorderStroke(0.5.dp, if (isImeActive) WsTextPrimary else WsPopoverBorder),
-                    modifier = Modifier.weight(1.05f).height(36.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (isImeActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                            contentDescription = if (isImeActive) tr("kbd.a11y_hide_ime") else tr("kbd.a11y_show_ime"),
-                            tint = if (isImeActive) WsBg else WsTextPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-                // Expand to multi-row dock
-                Surface(
-                    onClick = { isExpanded = true },
-                    color = WsElevatedBg,
-                    shape = RoundedCornerShape(7.dp),
-                    border = BorderStroke(0.5.dp, WsPopoverBorder),
-                    modifier = Modifier.weight(1.25f).height(36.dp)
-                ) {
+            // Dispose held keys and repeat jobs when the keyboard changes under a finger.
+            key(rows) {
+                rows.forEachIndexed { index, keys ->
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = if (wide) 8.dp else 4.dp)
+                            .padding(top = gap).height(rowHeight),
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(tr("kbd.expand"), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = WsTextPrimary)
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowUp,
-                            contentDescription = tr("kbd.a11y_expand"),
-                            tint = WsTextMuted,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                }
-            }
-        } else {
-            // Expanded multi-row Mac auxiliary keyboard
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                // Header control bar: Page switcher + Pinyin preview + [输入法] + [收起] + [关闭]
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    SimKeyPage.entries.forEach { page ->
-                        val selected = (activePage == page)
-                        Surface(
-                            onClick = { activePage = page },
-                            color = if (selected) WsActiveTabBg else Color.Transparent,
-                            shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(0.5.dp, if (selected) WsPopoverBorder else WsBorder)
-                        ) {
-                            Text(
-                                text = page.label,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selected) WsTextPrimary else WsTextMuted,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    if (composingPreview.isNotBlank()) {
-                        Text(
-                            text = composingPreview,
-                            fontSize = 11.sp,
-                            color = WsOnline,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
-                        )
-                    } else {
-                        Spacer(Modifier.weight(1f))
-                    }
-
-                    // System IME soft keyboard toggle
-                    Surface(
-                        onClick = onToggleIme,
-                        color = if (isImeActive) WsTextPrimary else WsElevatedBg,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(0.5.dp, if (isImeActive) WsTextPrimary else WsPopoverBorder)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isImeActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                                contentDescription = null,
-                                tint = if (isImeActive) WsBg else WsTextPrimary,
-                                modifier = Modifier.size(13.5.dp)
-                            )
-                            Text(
-                                text = if (isImeActive) tr("kbd.hide_ime_short") else tr("kbd.show_ime_short"),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (isImeActive) WsBg else WsTextPrimary
-                            )
-                        }
-                    }
-
-                    // Collapse to 1-row
-                    Surface(
-                        onClick = { isExpanded = false },
-                        color = WsElevatedBg,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(0.5.dp, WsBorder)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(tr("kbd.collapse"), fontSize = 11.sp, color = WsTextPrimary)
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = tr("kbd.a11y_collapse"),
-                                tint = WsTextMuted,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-
-                    // Close entire dock
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onCloseDock),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = tr("kbd.a11y_close_dock"),
-                            tint = WsTextMuted,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
-
-                when (activePage) {
-                    SimKeyPage.MAIN -> {
-                        // Row 1: Esc | Tab | Space | ⌫ | ⌦ | ⏎
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
+                        if (computer && !collapsed && index == rows.lastIndex) {
                             SimKeyCap(
-                                label = "Esc",
+                                label = "Fn",
                                 modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.ESCAPE, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "Tab",
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.TAB, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = tr("kbd.space"),
-                                repeatable = true,
-                                modifier = Modifier.weight(1.85f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.SPACE, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "⌫",
-                                repeatable = true,
-                                modifier = Modifier.weight(1.1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DELETE, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "⌦",
-                                repeatable = true,
-                                modifier = Modifier.weight(0.95f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.FORWARD_DELETE, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = tr("kbd.return"),
+                                active = page == KeyboardPage.FUNCTION,
                                 emphasized = true,
-                                modifier = Modifier.weight(1.25f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.RETURN, null, rep) }
-                            )
-                        }
-
-                        // Row 2: ⌘ | ⌃ | ⌥ | ⇧ | Home | PgUp | ↑ | End (8 equal columns)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            SimKeyCap(
-                                label = "⌘",
-                                subtitle = "Cmd",
-                                active = (stickyModifiers and MacModifiers.COMMAND) != 0,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onToggleModifier(MacModifiers.COMMAND) }
-                            )
-                            SimKeyCap(
-                                label = "⌃",
-                                subtitle = "Ctrl",
-                                active = (stickyModifiers and MacModifiers.CONTROL) != 0,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onToggleModifier(MacModifiers.CONTROL) }
-                            )
-                            SimKeyCap(
-                                label = "⌥",
-                                subtitle = "Opt",
-                                active = (stickyModifiers and MacModifiers.OPTION) != 0,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onToggleModifier(MacModifiers.OPTION) }
-                            )
-                            SimKeyCap(
-                                label = "⇧",
-                                subtitle = "Shift",
-                                active = (stickyModifiers and MacModifiers.SHIFT) != 0,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onToggleModifier(MacModifiers.SHIFT) }
-                            )
-                            SimKeyCap(
-                                label = "Home",
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.HOME, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "PgUp",
-                                repeatable = true,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.PAGE_UP, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "↑",
-                                emphasized = true,
-                                repeatable = true,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.UP, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "End",
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.END, null, rep) }
-                            )
-                        }
-
-                        // Row 3: ⌘C | ⌘V | ⌘X | ⌘Z | PgDn | ← | ↓ | → (Inverted-T arrow cluster aligned with ↑ above!)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            SimKeyCap(
-                                label = "⌘C",
-                                subtitle = tr("kbd.copy"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.C, MacModifiers.COMMAND, false) }
-                            )
-                            SimKeyCap(
-                                label = "⌘V",
-                                subtitle = tr("kbd.paste"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.V, MacModifiers.COMMAND, false) }
-                            )
-                            SimKeyCap(
-                                label = "⌘X",
-                                subtitle = tr("kbd.cut"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.X, MacModifiers.COMMAND, false) }
-                            )
-                            SimKeyCap(
-                                label = "⌘Z",
-                                subtitle = tr("kbd.undo"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.Z, MacModifiers.COMMAND, false) }
-                            )
-                            SimKeyCap(
-                                label = "PgDn",
-                                repeatable = true,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.PAGE_DOWN, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "←",
-                                emphasized = true,
-                                repeatable = true,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.LEFT, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "↓",
-                                emphasized = true,
-                                repeatable = true,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.DOWN, null, rep) }
-                            )
-                            SimKeyCap(
-                                label = "→",
-                                emphasized = true,
-                                repeatable = true,
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { rep -> onSendKeyTap(MacKeyCodes.RIGHT, null, rep) }
-                            )
-                        }
-                    }
-
-                    SimKeyPage.COMBOS -> {
-                        SimComboRows.forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                rowItems.forEach { item ->
-                                    SimKeyCap(
-                                        label = item.keyHint,
-                                        subtitle = tr(item.subtitleKey),
-                                        modifier = Modifier.weight(1f),
-                                        onTrigger = { onSendKeyTap(item.keyCode, item.modifiers, false) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    SimKeyPage.FKEYS -> {
-                        val fRow1 = listOf(
-                            "F1" to MacKeyCodes.F1, "F2" to MacKeyCodes.F2, "F3" to MacKeyCodes.F3,
-                            "F4" to MacKeyCodes.F4, "F5" to MacKeyCodes.F5, "F6" to MacKeyCodes.F6
-                        )
-                        val fRow2 = listOf(
-                            "F7" to MacKeyCodes.F7, "F8" to MacKeyCodes.F8, "F9" to MacKeyCodes.F9,
-                            "F10" to MacKeyCodes.F10, "F11" to MacKeyCodes.F11, "F12" to MacKeyCodes.F12
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            fRow1.forEach { (lbl, code) ->
-                                SimKeyCap(
-                                    label = lbl,
-                                    modifier = Modifier.weight(1f),
-                                    onTrigger = { onSendKeyTap(code, null, false) }
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            fRow2.forEach { (lbl, code) ->
-                                SimKeyCap(
-                                    label = lbl,
-                                    modifier = Modifier.weight(1f),
-                                    onTrigger = { onSendKeyTap(code, null, false) }
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            SimKeyCap(
-                                label = "⌘[",
-                                subtitle = tr("kbd.back"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.LEFT_BRACKET, MacModifiers.COMMAND, false) }
-                            )
-                            SimKeyCap(
-                                label = "⌘]",
-                                subtitle = tr("kbd.forward"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.RIGHT_BRACKET, MacModifiers.COMMAND, false) }
-                            )
-                            SimKeyCap(
-                                label = "⌘⇧Z",
-                                subtitle = tr("kbd.redo"),
-                                modifier = Modifier.weight(1f),
+                                height = rowHeight,
                                 onTrigger = {
-                                    onSendKeyTap(MacKeyCodes.Z, MacModifiers.COMMAND or MacModifiers.SHIFT, false)
+                                    onPage(if (page == KeyboardPage.FUNCTION) KeyboardPage.FULL else KeyboardPage.FUNCTION)
                                 }
                             )
+                        }
+                        // A collapsed phone row also needs room for Expand and Close.
+                        val visibleKeys = if (collapsed && !wide) keys.dropLast(4) else keys
+                        visibleKeys.forEach { item ->
+                            val shifted = stickyModifiers and MacModifiers.SHIFT != 0
+                            val active = item.code == null && stickyModifiers and item.modifiers != 0
                             SimKeyCap(
-                                label = "⌘Q",
-                                subtitle = tr("kbd.quit_app"),
-                                modifier = Modifier.weight(1f),
-                                onTrigger = { onSendKeyTap(MacKeyCodes.Q, MacModifiers.COMMAND, false) }
+                                label = if (shifted) item.shiftedLabel ?: item.label else item.label,
+                                subtitle = item.subtitleKey?.let { tr(it) },
+                                modifier = Modifier.weight(item.weight),
+                                active = active,
+                                emphasized = item.code == null || item.code == MacKeyCodes.RETURN ||
+                                    item.code == MacKeyCodes.DELETE,
+                                // One-shot modifiers must not turn a held shortcut into plain repeats.
+                                repeatable = item.repeatable && stickyModifiers == 0,
+                                height = rowHeight,
+                                onTrigger = { repeat -> onPress(item, repeat) }
                             )
+                        }
+                        if (collapsed) {
+                            KeyboardBarButton(Icons.Rounded.KeyboardArrowUp, tr("kbd.a11y_expand")) {
+                                collapsed = false
+                            }
+                            KeyboardBarButton(Icons.Rounded.Close, tr("kbd.a11y_close_dock"), onClose)
                         }
                     }
                 }
+                if (rows.isNotEmpty()) Spacer(Modifier.height(gap))
             }
         }
+    }
+}
+
+@Composable
+private fun KeyboardBarButton(icon: ImageVector, title: String, onClick: () -> Unit) {
+    val close = icon == Icons.Rounded.Close
+    Box(
+        modifier = Modifier.width(42.dp).fillMaxHeight().clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            icon, title, tint = if (close) Color(0xFF28292F) else WsTextPrimary,
+            modifier = if (close) Modifier.size(21.dp).background(Color(0xFFE4E5EA), CircleShape)
+            else Modifier.size(22.dp)
+        )
     }
 }
 
@@ -5306,19 +5039,19 @@ private fun SimKeyCap(
     var isPressed by remember { mutableStateOf(false) }
 
     val bgColor = when {
-        active -> WsTextPrimary
-        isPressed -> Color(0xFF3A3A44)
-        emphasized -> WsElevatedBg
-        else -> WsKeycapBg
+        active -> Color(0xFF386FE0)
+        isPressed -> Color(0xFF666A78)
+        emphasized -> Color(0xFF34363F)
+        else -> Color(0xFF484B56)
     }
     val borderColor = when {
-        active -> WsTextPrimary
+        active -> Color(0xFF6398FF)
         isPressed -> WsTextMuted
         emphasized -> WsPopoverBorder
-        else -> Color(0xFF32323A)
+        else -> Color(0xFF555864)
     }
-    val fgColor = if (active) WsBg else WsTextPrimary
-    val subColor = if (active) WsBg.copy(alpha = 0.72f) else WsTextMuted
+    val fgColor = WsTextPrimary
+    val subColor = Color(0xFFC9CBD4)
 
     Box(
         modifier = modifier
@@ -5326,6 +5059,14 @@ private fun SimKeyCap(
             .clip(RoundedCornerShape(7.dp))
             .background(bgColor)
             .border(0.5.dp, borderColor, RoundedCornerShape(7.dp))
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                if (active) selected = true
+                onClick {
+                    currentOnTrigger(false)
+                    true
+                }
+            }
             .pointerInput(repeatable) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -5360,24 +5101,30 @@ private fun SimKeyCap(
             ) {
                 Text(
                     text = label,
-                    fontSize = 11.5.sp,
-                    lineHeight = 13.sp,
+                    fontSize = if (height >= 39.dp) 14.sp else 12.sp,
+                    lineHeight = if (height >= 39.dp) 16.sp else 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = fgColor,
                     maxLines = 1
                 )
                 Text(
                     text = subtitle,
-                    fontSize = 9.sp,
-                    lineHeight = 10.sp,
+                    fontSize = if (height >= 39.dp) 11.sp else 9.sp,
+                    lineHeight = if (height >= 39.dp) 13.sp else 10.sp,
                     color = subColor,
+                    overflow = TextOverflow.Ellipsis,
                     maxLines = 1
                 )
             }
         } else {
             Text(
                 text = label,
-                fontSize = 12.sp,
+                fontSize = when {
+                    label.length >= 4 -> 11.sp
+                    label.length > 1 -> 12.sp
+                    height >= 34.dp -> 15.sp
+                    else -> 13.sp
+                },
                 fontWeight = FontWeight.Medium,
                 color = fgColor,
                 maxLines = 1

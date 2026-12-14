@@ -29,6 +29,8 @@ enum StreamQualityMode: UInt32, CaseIterable, Identifiable, Sendable, Equatable 
     case balanced = 2
     case smooth = 3
     case low = 4
+    case ultra = 5
+    case original = 6
 
     var id: UInt32 { rawValue }
 
@@ -39,6 +41,8 @@ enum StreamQualityMode: UInt32, CaseIterable, Identifiable, Sendable, Equatable 
         case .balanced: return L10n.t("quality.balanced")
         case .smooth: return L10n.t("quality.smooth")
         case .low: return L10n.t("quality.low")
+        case .ultra: return L10n.t("quality.ultra")
+        case .original: return L10n.t("quality.original")
         }
     }
 
@@ -49,6 +53,8 @@ enum StreamQualityMode: UInt32, CaseIterable, Identifiable, Sendable, Equatable 
         case .balanced: return L10n.t("quality.balanced.detail")
         case .smooth: return L10n.t("quality.smooth.detail")
         case .low: return L10n.t("quality.low.detail")
+        case .ultra: return L10n.t("quality.ultra.detail")
+        case .original: return L10n.t("quality.original.detail")
         }
     }
 }
@@ -180,6 +186,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 }
             case .high:
                 targetMaxPx = max(targetMaxPx, networkTier == .lan ? 3200.0 : 2560.0)
+            case .ultra:
+                targetMaxPx = max(targetMaxPx, 3840.0)
+            case .original:
+                targetMaxPx = max(targetMaxPx, max(nativeW, nativeH))
             case .balanced:
                 targetMaxPx = min(targetMaxPx, 1920.0)
             case .smooth:
@@ -206,13 +216,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     private func effectiveTargetFPS(baseFPS: Int) -> Int {
+        let requestedFPS = max(15, min(144, clientQuality.maxFPS > 0 ? clientQuality.maxFPS : baseFPS))
         var tierCap: Int
         switch networkTier {
         case .lan:
-            tierCap = max(20, min(60, baseFPS))
+            tierCap = requestedFPS
         case .wanDirect:
             let cap = (linkRTTMs >= 95 || congestionLevel >= 1) ? 30 : 45
-            tierCap = max(20, min(cap, baseFPS))
+            tierCap = min(cap, requestedFPS)
         case .wanRelay:
             let cap: Int
             if linkRTTMs >= 250 || congestionLevel >= 2 {
@@ -224,26 +235,23 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             } else {
                 cap = 30
             }
-            tierCap = min(cap, max(15, baseFPS))
+            tierCap = min(cap, requestedFPS)
         }
 
-        switch clientQuality.mode {
-        case .auto:
-            if congestionLevel >= 2 {
+        // Older clients send maxFPS=0, so retain their quality-mode frame-rate caps.
+        if clientQuality.maxFPS <= 0 {
+            switch clientQuality.mode {
+            case .auto:
+                if congestionLevel >= 2 { tierCap = min(tierCap, 24) }
+            case .high, .ultra, .original:
+                break
+            case .balanced:
+                tierCap = min(tierCap, 45)
+            case .smooth:
+                tierCap = min(tierCap, 30)
+            case .low:
                 tierCap = min(tierCap, 24)
             }
-        case .high:
-            tierCap = min(tierCap, 60)
-        case .balanced:
-            tierCap = min(tierCap, 45)
-        case .smooth:
-            tierCap = min(tierCap, 30)
-        case .low:
-            tierCap = min(tierCap, 24)
-        }
-
-        if clientQuality.maxFPS > 0 {
-            tierCap = min(tierCap, max(15, clientQuality.maxFPS))
         }
         return max(15, tierCap)
     }
@@ -673,7 +681,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func setTargetFPS(_ fps: Int) {
-        let clamped = max(20, min(60, fps))
+        let clamped = max(20, min(144, fps))
         captureQueue.async { [weak self] in
             guard let self, self.currentFPS != clamped else { return }
             self.currentFPS = clamped
@@ -711,11 +719,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     private func computeTargetBitrate(width: Int32, height: Int32, fps: Int) -> Int {
         let pixels = Int(width) * Int(height)
-        let fpsFactor = 0.25 + 0.75 * (Double(max(20, min(60, fps))) / 60.0)
+        let fpsFactor = Double(max(20, min(144, fps))) / 60.0
         var bps: Int
         switch networkTier {
         case .lan:
-            let base60 = min(16_000_000, max(6_000_000, Int(Double(pixels) * 4.2)))
+            let base60 = min(30_000_000, max(6_000_000, Int(Double(pixels) * 4.2)))
             bps = max(4_000_000, Int(Double(base60) * fpsFactor))
         case .wanDirect:
             let base45 = min(6_500_000, max(2_400_000, Int(Double(pixels) * 2.1)))
@@ -738,11 +746,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
             } else if networkTier == .wanRelay {
                 bps = min(bps, 9_500_000)
             }
-        case .high:
+        case .high, .ultra, .original:
             let hiTarget = Int(Double(pixels) * (networkTier == .lan ? 4.2 : 2.3) * fpsFactor)
             let hiCap = switch networkTier {
-            case .lan: 16_000_000
-            case .wanDirect: 10_000_000
+            case .lan: 30_000_000
+            case .wanDirect: 15_000_000
             case .wanRelay: 9_500_000
             }
             bps = min(hiCap, max(bps, hiTarget))

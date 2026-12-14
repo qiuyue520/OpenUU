@@ -80,6 +80,8 @@ public partial class ProxyWindow : Window
     private bool _isDebugHudEnabled;
     private bool _isAudioMuted;
     private uint _qualityMode;
+    private int _maxFps = 60;
+    private int _customBitrateKbps;
     private string _remoteHostOs = "";
     private HostScreenPowerSnapshot _hostScreenPower = new();
     private string? _lastBadgeText;
@@ -110,6 +112,8 @@ public partial class ProxyWindow : Window
     public Action? OnBeforePasteShortcut { get; set; }
     public Action? OnToggleAudioMute { get; set; }
     public Action<uint>? OnSelectQualityMode { get; set; }
+    public Action<int>? OnSelectMaxFps { get; set; }
+    public Action<int>? OnSelectCustomBitrate { get; set; }
     public Action<bool>? OnRequestHostScreenOff { get; set; }
 
     public ProxyWindow(
@@ -1525,12 +1529,13 @@ public partial class ProxyWindow : Window
             _detachedDockBtn.ToolTip = L10n.T("proxy.dock_bar_inside_tip");
         if (_detachedQualityBtn != null)
         {
-            string qLabel = QualityModeShortLabel(_qualityMode);
-            _detachedQualityBtn.Content = $"{qLabel} ▾";
-            _detachedQualityBtn.Foreground = _qualityMode == 1
+            string qLabel = _customBitrateKbps > 0 ? $"{_customBitrateKbps / 1000} Mbps" : QualityModeShortLabel(_qualityMode);
+            string qDetail = _customBitrateKbps > 0 ? L10n.T("quality.custom_bitrate.detail") : QualityModeDetailLabel(_qualityMode);
+            _detachedQualityBtn.Content = $"{qLabel} · {_maxFps} ▾";
+            _detachedQualityBtn.Foreground = (_customBitrateKbps > 0 || _qualityMode is 1 or 5 or 6)
                 ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(96, 165, 250))
                 : new SolidColorBrush(System.Windows.Media.Color.FromRgb(226, 232, 240));
-            _detachedQualityBtn.ToolTip = L10n.F("proxy.quality_btn_tip", qLabel, QualityModeDetailLabel(_qualityMode));
+            _detachedQualityBtn.ToolTip = L10n.F("proxy.quality_btn_tip", $"{qLabel} · {_maxFps}fps", qDetail);
         }
         if (_detachedHostScreenBtn != null)
             ApplyHostScreenButtonStyle(_detachedHostScreenBtn);
@@ -1691,6 +1696,8 @@ public partial class ProxyWindow : Window
         2 => L10n.T("quality.balanced"),
         3 => L10n.T("quality.smooth"),
         4 => L10n.T("quality.low"),
+        5 => L10n.T("quality.ultra"),
+        6 => L10n.T("quality.original"),
         _ => L10n.T("quality.auto")
     };
 
@@ -1700,22 +1707,39 @@ public partial class ProxyWindow : Window
         2 => L10n.T("quality.balanced.detail"),
         3 => L10n.T("quality.smooth.detail"),
         4 => L10n.T("quality.low.detail"),
+        5 => L10n.T("quality.ultra.detail"),
+        6 => L10n.T("quality.original.detail"),
         _ => L10n.T("quality.auto.detail")
     };
 
     private void UpdateQualityButtonVisuals()
     {
-        string qLabel = QualityModeShortLabel(_qualityMode);
-        QualityBtn.Content = $"{qLabel} ▾";
-        QualityBtn.Foreground = _qualityMode == 1
+        string qLabel = _customBitrateKbps > 0 ? $"{_customBitrateKbps / 1000} Mbps" : QualityModeShortLabel(_qualityMode);
+        string qDetail = _customBitrateKbps > 0 ? L10n.T("quality.custom_bitrate.detail") : QualityModeDetailLabel(_qualityMode);
+        QualityBtn.Content = $"{qLabel} · {_maxFps} ▾";
+        QualityBtn.Foreground = (_customBitrateKbps > 0 || _qualityMode is 1 or 5 or 6)
             ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(96, 165, 250))
             : new SolidColorBrush(System.Windows.Media.Color.FromRgb(226, 232, 240));
-        QualityBtn.ToolTip = L10n.F("proxy.quality_btn_tip", qLabel, QualityModeDetailLabel(_qualityMode));
+        QualityBtn.ToolTip = L10n.F("proxy.quality_btn_tip", $"{qLabel} · {_maxFps}fps", qDetail);
     }
 
     public void SetQualityMode(uint mode)
     {
-        _qualityMode = mode <= 4 ? mode : 0u;
+        _qualityMode = mode <= 6 ? mode : 0u;
+        UpdateQualityButtonVisuals();
+        SyncDetachedBarContent();
+    }
+
+    public void SetMaxFps(int fps)
+    {
+        _maxFps = fps is 30 or 60 or 90 or 144 ? fps : 60;
+        UpdateQualityButtonVisuals();
+        SyncDetachedBarContent();
+    }
+
+    public void SetCustomBitrate(int bitrateKbps)
+    {
+        _customBitrateKbps = StreamBitrateOptions.NormalizeKbps(bitrateKbps);
         UpdateQualityButtonVisuals();
         SyncDetachedBarContent();
     }
@@ -1732,18 +1756,88 @@ public partial class ProxyWindow : Window
             StaysOpen = false
         };
 
-        for (uint m = 0; m <= 4; m++)
+        for (uint m = 0; m <= 6; m++)
         {
             uint modeVal = m;
             var item = new WpfMenuItem
             {
                 Header = $"{QualityModeShortLabel(modeVal)}  —  {QualityModeDetailLabel(modeVal)}",
                 IsCheckable = true,
-                IsChecked = _qualityMode == modeVal
+                IsChecked = _customBitrateKbps == 0 && _qualityMode == modeVal
             };
             item.Click += (_, _) => OnSelectQualityMode?.Invoke(modeVal);
             menu.Items.Add(item);
         }
+
+        menu.Items.Add(new WpfSeparator());
+        var bitrateMenu = new WpfMenuItem { Header = L10n.T("quality.custom_bitrate") };
+        var presetBitrateItem = new WpfMenuItem
+        {
+            Header = L10n.T("quality.preset_bitrate"),
+            IsCheckable = true,
+            IsChecked = _customBitrateKbps == 0
+        };
+        presetBitrateItem.Click += (_, _) => OnSelectCustomBitrate?.Invoke(0);
+        bitrateMenu.Items.Add(presetBitrateItem);
+        var input = new System.Windows.Controls.TextBox
+        {
+            Width = 56, MaxLength = 3, Padding = new Thickness(4, 2, 4, 2),
+            Text = _customBitrateKbps > 0 ? (_customBitrateKbps / 1000).ToString() : "",
+            ToolTip = L10n.T("quality.custom_bitrate.detail")
+        };
+        var apply = new WpfButton { Content = "✓", MinWidth = 30, Padding = new Thickness(5, 2, 5, 2) };
+        void CommitBitrate()
+        {
+            if (!StreamBitrateOptions.TryParseMbps(input.Text, out int mbps))
+            {
+                input.Focus();
+                input.SelectAll();
+                return;
+            }
+            menu.IsOpen = false;
+            OnSelectCustomBitrate?.Invoke(mbps * 1_000);
+        }
+        input.GotKeyboardFocus += (_, _) => input.SelectAll();
+        input.PreviewKeyDown += (_, key) =>
+        {
+            if (key.Key != Key.Enter) return;
+            key.Handled = true;
+            CommitBitrate();
+        };
+        apply.Click += (_, _) => CommitBitrate();
+        var editor = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+        editor.Children.Add(input);
+        editor.Children.Add(new TextBlock
+        {
+            Text = $"1–{StreamBitrateOptions.MaxMbps} Mbps", Margin = new Thickness(8, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        editor.Children.Add(apply);
+        bitrateMenu.Items.Add(new WpfMenuItem { Header = editor, StaysOpenOnClick = true });
+        bitrateMenu.Items.Add(new WpfSeparator());
+        foreach (int bitrateMbps in new[] { 1, 4, 8, 14, 20, 30, 50, 80, 100, 150, 200, 300, 400, StreamBitrateOptions.MaxMbps })
+        {
+            int bitrateKbps = bitrateMbps * 1_000;
+            var item = new WpfMenuItem
+            {
+                Header = $"{bitrateMbps} Mbps",
+                IsCheckable = true,
+                IsChecked = _customBitrateKbps == bitrateKbps
+            };
+            item.Click += (_, _) => OnSelectCustomBitrate?.Invoke(bitrateKbps);
+            bitrateMenu.Items.Add(item);
+        }
+        menu.Items.Add(bitrateMenu);
+
+        menu.Items.Add(new WpfSeparator());
+        var fpsMenu = new WpfMenuItem { Header = L10n.T("quality.fps_label") };
+        foreach (int fps in new[] { 30, 60, 90, 144 })
+        {
+            var item = new WpfMenuItem { Header = $"{fps} FPS", IsCheckable = true, IsChecked = _maxFps == fps };
+            item.Click += (_, _) => OnSelectMaxFps?.Invoke(fps);
+            fpsMenu.Items.Add(item);
+        }
+        menu.Items.Add(fpsMenu);
 
         OpenPillContextMenu(menu);
     }

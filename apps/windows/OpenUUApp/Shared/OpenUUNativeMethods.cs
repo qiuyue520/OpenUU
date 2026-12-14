@@ -404,6 +404,9 @@ internal static unsafe class OpenUUNativeMethods
     internal static extern void openuu_encoder_force_keyframe(IntPtr enc);
 
     [DllImport(MediaDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_encoder_bitrate_limit(IntPtr enc);
+
+    [DllImport(MediaDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int openuu_encoder_set_bitrate(IntPtr enc, int bitrateBps, int fps);
 
     [DllImport(MediaDll, CallingConvention = CallingConvention.Cdecl)]

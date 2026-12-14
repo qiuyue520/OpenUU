@@ -78,6 +78,23 @@ On iOS, Android and touch-capable mobile browsers, OpenUU opens remote sessions 
 - **Configurable Snug parameters.** In the session control sheet or in global Settings: `75%–150%` view density (`85% / 100% / 125%` presets plus `5%` steps with a live logical-width preview), short-screen policy (`Proportional Fit` or `Preserve Width`), restore on window switch (1.5 s debounce) or on disconnect, follow device rotation, disconnect grace period (`Immediate / 15s / 60s`), per-app **Keep Original Layout** exclusions, `A− / 100% / A+` remote font zoom, and **Restore All Host Windows Now**.
 - **Mobile App Library.** **Running** lists apps in live MRU order with pinned favorites and every window of each app, including minimized, full-screen and other-Space windows, with New Window / Close / Quit / Force Quit. **All Apps** cold-launches installed apps (macOS app bundles, Windows Start Menu shortcuts). Search accepts Chinese Pinyin, full or initials (`wx` → 微信).
 
+**Controlling a computer from Android**
+
+The connected workspace requests landscape orientation. Leaving it restores your previous setting. Open the full desktop or an application, then use **Actions** and **Keyboard** on the right. A three-finger vertical swipe brings back the tab strip for switching windows.
+
+- **Actions** shows estimated data use since connecting, including other traffic from the same Android app. If Android does not expose the counters, it shows only received audio and video. Toggle remote sound, open stream quality settings, or disconnect here.
+- **Keyboard** opens the phone's input method. Focus the remote text field first. Switch to **Shortcuts** for one-tap commands or **PC keyboard** for letters, numbers, arrows and modifiers. Tap Ctrl, then C to copy. Tap Fn for function and navigation keys. Tap × or tap the video with three fingers to close the keyboard.
+- **Virtual mouse** opens from the circular mouse icon. Drag the ball or center grip to reposition it. The bottom pad moves the pointer. Press and drag the left or right button to drag on the computer, or hold a button and move on the pad with a second finger. Swipe the wheel to scroll.
+- **Windows privacy screen** requires Windows 10 version 2004 or newer and a compatible capture path. Allow privacy screen requests in the host settings. After unlocking the desktop, choose **Actions → Privacy screen** on Android. Disconnect or press **Ctrl+Alt+Shift+F12** locally to dismiss. This visual cover leaves local input available and does not cover the Windows sign-in or secure desktop. Check your display and the remote feed before relying on it.
+  - On the PC, go to **Settings → Privacy screen wallpaper → Choose picture** to select and preview a JPG, PNG or BMP (up to 32 MB and 64 megapixels). You can also add a message. OpenUU keeps a local copy, so you can move the original. It centers and crops the picture to fill each display. Choosing a new picture or **Use default** updates an active privacy screen and leaves the original file untouched.
+- **Android desktop controls**: Direct touch and the floating virtual mouse work together. Drag the expanded mouse body or use its left/right buttons while holding and moving. Enable **Open full desktop after connecting** in mobile settings for landscape, immersive full-desktop sessions. Tap a device to open it.
+- **Privacy screen input**: The Windows privacy cover suppresses local mouse and keyboard events while allowing authenticated remote control. Keep **Ctrl+Alt+Shift+F12** available for local emergency dismissal. Disconnecting always removes the cover and input guard.
+- **Connecting while Windows is locked** requires the Windows host service running on an awake, reachable computer. Connect normally and open the full desktop to sign in with Windows credentials. The remote access code does not unlock Windows.
+
+**Adjusting video quality from Android**
+
+Update both the Android client and the Windows host. Open **Actions → Stream quality and settings → Stream Quality**, choose 30, 60, 90 or 144 FPS, then turn on **Custom bitrate ceiling**. Drag the slider or tap a shortcut such as **500**. The live readout shows the decoded resolution, frame rate and incoming bitrate. Selecting a preset turns off the custom ceiling. At a sustained 500 Mbps, video alone uses about 62.5 MB/s.
+
 <details>
 <summary><b>Touch gesture reference (iOS and Android)</b></summary>
 
@@ -227,7 +244,7 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 
 ## Key Features
 
-- **60 FPS hardware video and remote audio.** H.264 / HEVC hardware encode and decode up to **60 FPS**, with no paid tiers. 48 kHz stereo audio without a virtual audio driver.
+- **Configurable video and remote audio.** Updated Android and Windows clients can request up to 144 FPS from the updated Windows host over LAN, direct WAN or relay. HD targets up to 2560 pixels on the long edge at 8 Mbps and Ultra up to 4K at 14 Mbps. Original targets 30 Mbps at native resolution. Custom mode keeps native resolution with a 1–500 Mbps target. Actual output varies with motion, display refresh, encoding, decoding and available bandwidth. Congestion lowers the bitrate temporarily. H.264 and HEVC are supported, with 48 kHz stereo audio and no virtual audio driver.
 - **5-layer connection fallback.** Hosts on the same LAN are discovered automatically. Over the internet OpenUU tries **LAN QUIC → public IPv6 / port-forward → STUN / UDP hole punching (WebRTC P2P in the browser) → self-hosted relay → public relay** and keeps the fastest path that works. LAN addresses are read straight from the OS network interfaces, so a TUN/VPN proxy such as Clash or Surge doesn't hide them.
 - **No server of your own required.** There is no account to create, and connections work out of the box through the default public coordination and relay nodes. The Web Client reuses those nodes and needs no extra TURN or signaling server. If you'd rather keep everything on your own infrastructure, both services are [self-hostable](#self-hosting).
 - **Mobile workspace.** Snug-style touch workspace on iOS, Android and mobile browsers, with in-place window fitting on the host. See [Mobile](#mobile-snug-style-touch-workspace).

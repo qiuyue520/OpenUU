@@ -10,13 +10,16 @@ using OpenUU.Shared;
 /// and encodes into low-latency Annex-B H.264 / HEVC via <c>openuu_win_media.dll</c>.
 /// </summary>
 public sealed record ClientStreamQualityConfig(
-    uint Mode = 0, // 0=Auto, 1=High, 2=Balanced, 3=Smooth, 4=Low
+    uint Mode = 0, // 0=Auto or custom bitrate, 1=High, 2=Balanced, 3=Smooth, 4=Low, 5=Ultra, 6=Original
     int MaxLongEdge = 0,
     int MaxFps = 0,
     int MaxBitrateKbps = 0,
     bool PreferHevc = false,
     bool HevcUnsupported = false
-);
+)
+{
+    public bool IsCustom => Mode == 0 && MaxBitrateKbps > 0;
+}
 
 public sealed unsafe class ScreenCaptureEngine : IDisposable
 {
@@ -50,7 +53,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     private volatile bool _dynamicResolutionEnabled = true;
     private StreamNetworkTier _networkTier = StreamNetworkTier.Lan;
     private volatile uint _linkRttMs;
-    private ClientStreamQualityConfig _clientQuality = new();
+    private volatile ClientStreamQualityConfig _clientQuality = new();
     private volatile int _congestionLevel;
     private long _lastCongestionTickMs;
     private long _lastCongestionKeyframeTickMs;
@@ -71,15 +74,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     public uint LinkRttMs
     {
         get => _linkRttMs;
-        set
-        {
-            static uint Bucket(uint ms) => ms >= 260 ? 4u : (ms >= 180 ? 3u : (ms >= 120 ? 2u : (ms >= 65 ? 1u : 0u)));
-            uint prevBucket = Bucket(_linkRttMs);
-            uint nextBucket = Bucket(value);
-            _linkRttMs = value;
-            if (prevBucket != nextBucket)
-                _reconfigRequested = true;
-        }
+        // Auto dimensions are re-evaluated each frame. A change in RTT alone
+        // must not restart an encoder with unchanged settings.
+        set => _linkRttMs = value;
     }
 
     public ClientStreamQualityConfig ClientQuality
@@ -89,6 +86,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         {
             if (_clientQuality != value)
             {
+                if (_clientQuality.IsCustom != value.IsCustom)
+                    _congestionLevel = Math.Min(_congestionLevel, 3);
                 _clientQuality = value;
                 _reconfigRequested = true;
                 _forceKeyframe = true;
@@ -98,11 +97,10 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
     public void HandleCongestion()
     {
-        int maxLevel = _networkTier == StreamNetworkTier.WanRelay ? 3 : 2;
+        int maxLevel = _clientQuality.IsCustom ? 9 : 3;
         if (!_isFloatingPopover && _congestionLevel < maxLevel)
         {
             _congestionLevel = Math.Min(maxLevel, _congestionLevel + 1);
-            _reconfigRequested = true;
         }
         long now = Environment.TickCount64;
         Interlocked.Exchange(ref _lastCongestionTickMs, now);
@@ -140,17 +138,13 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         get => _networkTier;
         set
         {
-            if (_networkTier != value)
-            {
-                _networkTier = value;
-                _reconfigRequested = true;
-            }
+            _networkTier = value;
         }
     }
 
     public void SetTargetFps(int fps)
     {
-        int clamped = Math.Clamp(fps, 24, 60);
+        int clamped = Math.Clamp(fps, 24, 144);
         if (_baseFps != clamped)
         {
             _baseFps = clamped;
@@ -194,7 +188,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             _logicalHeight = MathF.Max(32f, item.LogicalHeight);
             _physicalWidth = Math.Max(64, item.PhysicalBounds.Width);
             _physicalHeight = Math.Max(48, item.PhysicalBounds.Height);
-            _baseFps = Math.Clamp(fps, 24, 60);
+            _baseFps = Math.Clamp(fps, 24, 144);
             _forceKeyframe = true;
             _reconfigRequested = false;
 
@@ -227,7 +221,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             _physicalHeight = screenH;
             _logicalWidth = (float)(screenW / dpiScale);
             _logicalHeight = (float)(screenH / dpiScale);
-            _baseFps = Math.Clamp(fps, 24, 60);
+            _baseFps = Math.Clamp(fps, 24, 144);
             _forceKeyframe = true;
             _reconfigRequested = false;
 
@@ -298,27 +292,28 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         }
         else
         {
-            float targetMaxPx = dynRes
-                ? tier switch
+            // Only Auto chooses a starting resolution from the connection.
+            // Explicit quality uses the same dimensions on LAN, direct WAN and relay.
+            float nativeLongEdge = MathF.Max(nativeW, nativeH);
+            float targetMaxPx = q.Mode switch
+            {
+                0 when q.IsCustom => nativeLongEdge,
+                1 => 2560f,
+                2 => 1920f,
+                3 => 1280f,
+                4 => 960f,
+                5 => 3840f,
+                6 => nativeLongEdge,
+                _ when !dynRes => nativeLongEdge,
+                _ when congLevel >= 2 => 1280f,
+                _ when congLevel == 1 => 1600f,
+                _ => tier switch
                 {
                     StreamNetworkTier.Lan => 3200f,
-                    StreamNetworkTier.WanDirect => (rttMs >= 140 || congLevel >= 2) ? 1280f : ((rttMs >= 65 || congLevel == 1) ? 1600f : 2560f),
-                    StreamNetworkTier.WanRelay => (rttMs >= 260 || congLevel >= 2) ? 1280f : ((rttMs >= 160 || congLevel == 1) ? 1600f : 1920f),
+                    StreamNetworkTier.WanDirect => rttMs >= 140 ? 1280f : rttMs >= 65 ? 1600f : 2560f,
+                    StreamNetworkTier.WanRelay => rttMs >= 260 ? 1280f : rttMs >= 160 ? 1600f : 1920f,
                     _ => 2560f
                 }
-                : tier switch
-                {
-                    StreamNetworkTier.WanRelay => 2560f,
-                    _ => 3840f
-                };
-
-            targetMaxPx = q.Mode switch
-            {
-                1 => MathF.Max(targetMaxPx, tier == StreamNetworkTier.Lan ? 3200f : 2560f),
-                2 => MathF.Min(targetMaxPx, 1920f),
-                3 => MathF.Min(targetMaxPx, 1280f),
-                4 => MathF.Min(targetMaxPx, 960f),
-                _ => congLevel >= 2 ? MathF.Min(targetMaxPx, 1280f) : (congLevel == 1 ? MathF.Min(targetMaxPx, 1600f) : targetMaxPx)
             };
 
             if (q.MaxLongEdge > 0)
@@ -336,65 +331,53 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         return (encW, encH, (ushort)Math.Min(65534, reportedW), (ushort)Math.Min(65534, reportedH));
     }
 
-    private static int EffectiveFps(int baseFps, StreamNetworkTier tier, uint rttMs, int congLevel, ClientStreamQualityConfig q)
+    private static int EffectiveFps(int baseFps, int congLevel, ClientStreamQualityConfig q)
     {
-        int cap = tier switch
-        {
-            StreamNetworkTier.Lan => Math.Clamp(baseFps, 20, 60),
-            StreamNetworkTier.WanDirect => Math.Clamp(baseFps, 20, (rttMs >= 95 || congLevel >= 1) ? 30 : 45),
-            StreamNetworkTier.WanRelay => Math.Min((rttMs >= 250 || congLevel >= 2) ? 18 : ((rttMs >= 160 || congLevel >= 1) ? 22 : (rttMs >= 110 ? 26 : 30)), Math.Max(15, baseFps)),
-            _ => 45
-        };
-        cap = q.Mode switch
-        {
-            1 => Math.Min(cap, 60),
-            2 => Math.Min(cap, 45),
-            3 => Math.Min(cap, 30),
-            4 => Math.Min(cap, 24),
-            _ => congLevel >= 2 ? Math.Min(cap, 24) : cap
-        };
         if (q.MaxFps > 0)
-            cap = Math.Min(cap, Math.Max(15, q.MaxFps));
-        return Math.Max(15, cap);
+            return Math.Clamp(q.MaxFps, 15, 144);
+
+        // Legacy clients do not specify a frame rate independently of quality.
+        int fps = Math.Clamp(baseFps, 15, 144);
+        return q.Mode switch
+        {
+            1 => Math.Min(fps, 60),
+            2 => Math.Min(fps, 45),
+            3 => Math.Min(fps, 30),
+            4 => Math.Min(fps, 24),
+            _ => congLevel >= 2 ? Math.Min(fps, 24) : fps
+        };
     }
 
-    private static int ComputeBitrate(int width, int height, int fps, StreamNetworkTier tier, uint rttMs, int congLevel, ClientStreamQualityConfig q)
+    private static int CustomBitrate(int requestedBps, int deviceLimitBps, int congLevel)
     {
-        long pixels = (long)width * height;
-        double fpsFactor = 0.25 + 0.75 * (Math.Clamp(fps, 20, 60) / 60.0);
-        int bps = tier switch
+        // Start congestion backoff at the negotiated rate, even when a device
+        // accepts a higher requested value than it can actually deliver.
+        int usable = Math.Min(requestedBps, deviceLimitBps);
+        return Math.Max(500_000, usable >> Math.Clamp(congLevel, 0, 9));
+    }
+
+    private static int ComputeBitrate(int width, int height, int fps, int congLevel, ClientStreamQualityConfig q)
+    {
+        // Bound the wire value before converting kbps to signed 32-bit bits/s.
+        // Manual targets bypass the automatic pixels-per-frame estimate.
+        int requested = StreamBitrateOptions.NormalizeKbps(q.MaxBitrateKbps) * 1000;
+        if (q.IsCustom)
+            return CustomBitrate(requested, int.MaxValue, congLevel);
+
+        int bps = q.Mode switch
         {
-            StreamNetworkTier.Lan => Math.Max(4_000_000, (int)(Math.Min(16_000_000L, Math.Max(6_000_000L, (long)(pixels * 4.2))) * fpsFactor)),
-            StreamNetworkTier.WanDirect => Math.Max(1_800_000, (int)(Math.Min(6_500_000L, Math.Max(2_400_000L, (long)(pixels * 2.1))) * fpsFactor)),
-            StreamNetworkTier.WanRelay => (int)Math.Clamp((long)(pixels * 2.1), 1_500_000L, 9_500_000L),
-            _ => 6_000_000
+            1 => 8_000_000,
+            2 => 3_400_000,
+            3 => 1_500_000,
+            4 => 780_000,
+            5 => 14_000_000,
+            6 => 30_000_000,
+            _ => (int)Math.Clamp((double)width * height * 4.2 * fps / 60.0, 1_500_000, 30_000_000)
         };
-        bps = q.Mode switch
-        {
-            1 => Math.Min(
-                tier switch
-                {
-                    StreamNetworkTier.Lan => 16_000_000,
-                    StreamNetworkTier.WanDirect => 10_000_000,
-                    _ => 9_500_000
-                },
-                Math.Max(bps, (int)(pixels * (tier == StreamNetworkTier.Lan ? 4.2 : 2.3) * fpsFactor))
-            ),
-            2 => Math.Min(bps, Math.Min(3_600_000, Math.Max(1_200_000, (int)(pixels * 1.85 * fpsFactor)))),
-            3 => Math.Min(bps, Math.Min(1_750_000, Math.Max(750_000, (int)(pixels * 1.25 * fpsFactor)))),
-            4 => Math.Min(bps, Math.Min(920_000, Math.Max(450_000, (int)(pixels * 0.90 * fpsFactor)))),
-            _ => tier == StreamNetworkTier.WanRelay
-                ? (rttMs >= 260 ? Math.Min(bps, 1_200_000)
-                    : (rttMs >= 180 ? Math.Min(bps, 2_500_000)
-                        : (rttMs >= 120 ? Math.Min(bps, 5_000_000) : Math.Min(bps, 9_500_000))))
-                : (rttMs >= 160 ? Math.Min(bps, 1_800_000) : bps)
-        };
-        if (congLevel == 1) bps = (int)(bps * 0.78);
-        else if (congLevel == 2) bps = (int)(bps * 0.58);
-        else if (congLevel >= 3) bps = (int)(bps * 0.42);
         if (q.MaxBitrateKbps > 0)
-            bps = Math.Min(bps, Math.Max(350_000, q.MaxBitrateKbps * 1000));
-        return Math.Max(tier == StreamNetworkTier.WanRelay ? 280_000 : 350_000, bps);
+            bps = Math.Min(bps, requested);
+        double factor = congLevel switch { <= 0 => 1.0, 1 => 0.78, 2 => 0.58, _ => 0.42 };
+        return Math.Max(500_000, (int)(bps * factor));
     }
 
     private void CaptureLoop(CancellationToken ct)
@@ -407,15 +390,19 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         int activeEncW = 0;
         int activeEncH = 0;
         int activeFps = 30;
+        int activeTargetBps = 0;
+        int deviceLimitBps = int.MaxValue;
         ushort reportedW = 0;
         ushort reportedH = 0;
 
         byte[] bgraBuf = Array.Empty<byte>();
-        byte[] annexBBuf = new byte[8 * 1024 * 1024]; // 8 MiB max single compressed frame
+        const int maxFrameBytes = 16 * 1024 * 1024; // Rust MAX_VIDEO_FRAME_LEN
+        byte[] annexBBuf = new byte[8 * 1024 * 1024];
         ulong lastHash = 0;
         long sentFramesAfterStart = 0;
         bool hasValidBgraForActiveSize = false;
         var sw = Stopwatch.StartNew();
+        using var clock = new CaptureFrameClock();
         long lastSentTickMs = 0;
         long lastSecureDeskWarnMs = -60_000;
         bool wasCaptureBlocked = false;
@@ -447,6 +434,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     Thread.Sleep(35);
                     continue;
                 }
+                long frameStart = Stopwatch.GetTimestamp();
                 long frameStartMs = sw.ElapsedMilliseconds;
 
                 if (!_isFullDesktop && _targetHwnd != IntPtr.Zero)
@@ -494,17 +482,31 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                 {
                     _congestionLevel = Math.Max(0, _congestionLevel - 1);
                     Interlocked.Exchange(ref _lastCongestionTickMs, Environment.TickCount64);
-                    _reconfigRequested = true;
                 }
 
                 var tier = _networkTier;
                 uint rtt = _linkRttMs;
                 int cong = _congestionLevel;
                 var q = _clientQuality;
-                int effFps = EffectiveFps(_baseFps, tier, rtt, cong, q);
+                int effFps = EffectiveFps(_baseFps, cong, q);
                 var dims = ComputeDimensions(snapLogW, snapLogH, snapPhysW, snapPhysH, tier, _dynamicResolutionEnabled, rtt, cong, q);
 
-                if (encoder == IntPtr.Zero || _reconfigRequested || dims.EncW != activeEncW || dims.EncH != activeEncH || effFps != activeFps)
+                bool rebuild = encoder == IntPtr.Zero || _reconfigRequested ||
+                    dims.EncW != activeEncW || dims.EncH != activeEncH || effFps != activeFps;
+                if (rebuild)
+                    deviceLimitBps = int.MaxValue;
+                int requestedBps = ComputeBitrate(dims.EncW, dims.EncH, effFps, 0, q);
+                int targetBps = q.IsCustom
+                    ? CustomBitrate(requestedBps, deviceLimitBps, cong)
+                    : Math.Min(deviceLimitBps, ComputeBitrate(dims.EncW, dims.EncH, effFps, cong, q));
+                if (!rebuild && activeTargetBps != targetBps)
+                {
+                    // Congestion changes usually only require a rate update.
+                    rebuild = OpenUUNativeMethods.openuu_encoder_set_bitrate(encoder, targetBps, effFps) != 0;
+                    if (!rebuild)
+                        activeTargetBps = targetBps;
+                }
+                if (rebuild)
                 {
                     _reconfigRequested = false;
                     if (encoder != IntPtr.Zero)
@@ -522,26 +524,35 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     reportedW = dims.ReportedW;
                     reportedH = dims.ReportedH;
 
-                    int bitrate = ComputeBitrate(activeEncW, activeEncH, activeFps, tier, rtt, cong, q);
+                    int bitrate = targetBps;
                     bool wantHevc = !q.HevcUnsupported && !_isFloatingPopover && (tier.PrefersHevc() || q.PreferHevc || q.Mode is 3 or 4);
                     byte preferredCodec = wantHevc ? (byte)2 : (byte)1;
-                    encoder = OpenUUNativeMethods.openuu_encoder_create(
-                        activeEncW,
-                        activeEncH,
-                        activeFps,
-                        bitrate,
-                        preferredCodec,
-                        out actualCodec,
-                        out _
-                    );
+                    byte isHardware;
+                    while (true)
+                    {
+                        encoder = OpenUUNativeMethods.openuu_encoder_create(
+                            activeEncW, activeEncH, activeFps, bitrate, preferredCodec,
+                            out actualCodec, out isHardware
+                        );
+                        if (encoder != IntPtr.Zero || !q.IsCustom || bitrate <= 8_000_000 || ct.IsCancellationRequested)
+                            break;
+                        // Older MFTs may reject a high target outright. Try lower rates
+                        // only after an actual failure, independent of the network tier.
+                        bitrate = Math.Max(8_000_000, bitrate / 2);
+                    }
                     if (encoder == IntPtr.Zero)
                     {
-                        OpenUULogger.Shared.Warn("CAPTURE", $"encoder_create failed win={_targetWindowId} {activeEncW}x{activeEncH}@{activeFps}");
-                        Thread.Sleep(100);
+                        OpenUULogger.Shared.Warn("CAPTURE", $"encoder_create failed win={_targetWindowId} {activeEncW}x{activeEncH}@{activeFps} target={targetBps}");
+                        ct.WaitHandle.WaitOne(100);
                         continue;
                     }
 
-                    int neededBgra = activeEncW * activeEncH * 4;
+                    deviceLimitBps = OpenUUNativeMethods.openuu_encoder_bitrate_limit(encoder);
+                    if (bitrate < targetBps)
+                        deviceLimitBps = Math.Min(deviceLimitBps, bitrate);
+                    activeTargetBps = Math.Min(bitrate, deviceLimitBps);
+                    OpenUULogger.Shared.Info("CAPTURE", $"encoder win={_targetWindowId} {activeEncW}x{activeEncH}@{activeFps} requested={requestedBps} configured={activeTargetBps} codec={actualCodec} hw={isHardware}");
+                    int neededBgra = checked(activeEncW * activeEncH * 4);
                     if (bgraBuf.Length < neededBgra)
                         bgraBuf = new byte[neededBgra];
 
@@ -652,7 +663,17 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                         );
                     }
 
-                    if (encodedBytes > 0)
+                    if (encodedBytes == -6)
+                    {
+                        // A large keyframe may exceed the initial scratch buffer.
+                        // The dropped reference frame must be replaced by a new IDR.
+                        if (annexBBuf.Length < maxFrameBytes)
+                            annexBBuf = new byte[maxFrameBytes];
+                        else
+                            HandleCongestion();
+                        _forceKeyframe = true;
+                    }
+                    else if (encodedBytes > 0)
                     {
                         if (isSameContent)
                         {
@@ -683,13 +704,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     }
                 }
 
-                int intervalMs = Math.Max(15, 1000 / Math.Max(1, activeFps));
-                int elapsedMs = (int)(sw.ElapsedMilliseconds - frameStartMs);
-                int sleepMs = intervalMs - elapsedMs;
-                if (sleepMs > 1)
-                {
-                    ct.WaitHandle.WaitOne(sleepMs);
-                }
+                clock.WaitForNextFrame(frameStart, activeFps, ct);
             }
         }
         catch (Exception ex)

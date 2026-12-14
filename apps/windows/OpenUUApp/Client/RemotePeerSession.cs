@@ -113,6 +113,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     private bool _lastConnectUsedEmptyPassword;
     public Action<RemotePeerSession>? OnReauthPinNeeded { get; set; }
     public uint QualityMode { get; private set; } = 0;
+    public int MaxFps { get; private set; } = 60;
+    public int CustomBitrateKbps { get; private set; }
     public bool PreferHevc { get; private set; } = true;
 
     public VideoStreamTelemetry? PrimaryVideoTelemetry
@@ -141,25 +143,55 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     public void ApplyStreamQuality(uint mode, bool preferHevc = true)
     {
-        QualityMode = mode <= 4 ? mode : 0u;
+        QualityMode = mode <= 6 ? mode : 0u;
+        CustomBitrateKbps = 0;
         PreferHevc = preferHevc;
         foreach (var win in _proxyWindows.Values)
-            win.SetQualityMode(QualityMode);
-        if (IsConnected)
         {
-            bool hevcSupported = VideoDisplayRenderer.ProbeHevcDecoderSupported();
-            Bridge.SendStreamQuality(
-                qualityMode: QualityMode,
-                maxLongEdge: 0,
-                maxFps: 0,
-                maxBitrateKbps: 0,
-                preferHevc: preferHevc && hevcSupported,
-                hevcUnsupported: !hevcSupported
-            );
+            win.SetQualityMode(QualityMode);
+            win.SetCustomBitrate(0);
+        }
+        SendStreamQualityPreference(requestKeyframe: true);
+        OnStateMutated?.Invoke();
+    }
+
+    public void ApplyStreamCustomBitrate(int bitrateKbps)
+    {
+        CustomBitrateKbps = StreamBitrateOptions.NormalizeKbps(bitrateKbps);
+        foreach (var win in _proxyWindows.Values)
+            win.SetCustomBitrate(CustomBitrateKbps);
+        SendStreamQualityPreference(requestKeyframe: true);
+        OnStateMutated?.Invoke();
+    }
+
+    public void ApplyStreamFrameRate(int fps)
+    {
+        MaxFps = fps is 30 or 60 or 90 or 144 ? fps : 60;
+        foreach (var win in _proxyWindows.Values)
+            win.SetMaxFps(MaxFps);
+        SendStreamQualityPreference(requestKeyframe: false);
+        OnStateMutated?.Invoke();
+    }
+
+    private void SendStreamQualityPreference(bool requestKeyframe)
+    {
+        if (!IsConnected) return;
+        bool hevcSupported = VideoDisplayRenderer.ProbeHevcDecoderSupported();
+        bool customBitrateEnabled = CustomBitrateKbps > 0;
+        int maxLongEdge = customBitrateEnabled ? 0 : QualityMode switch { 1 => 2560, 5 => 3840, _ => 0 };
+        int presetBitrateKbps = QualityMode switch { 1 => 8_000, 5 => 14_000, 6 => 30_000, _ => 0 };
+        int maxBitrateKbps = customBitrateEnabled ? CustomBitrateKbps : presetBitrateKbps;
+        Bridge.SendStreamQuality(
+            qualityMode: customBitrateEnabled ? 0u : QualityMode,
+            maxLongEdge: (uint)maxLongEdge,
+            maxFps: (uint)MaxFps,
+            maxBitrateKbps: (uint)maxBitrateKbps,
+            preferHevc: PreferHevc && hevcSupported,
+            hevcUnsupported: !hevcSupported
+        );
+        if (requestKeyframe)
             foreach (var wid in _proxyWindows.Keys.ToList())
                 Bridge.RequestKeyframe(wid);
-        }
-        OnStateMutated?.Invoke();
     }
 
     private bool _remoteIsMacOs = true;
@@ -287,14 +319,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         {
             if (IsConnected)
             {
-                Bridge.SendStreamQuality(
-                    qualityMode: 0,
-                    maxLongEdge: 0,
-                    maxFps: 0,
-                    maxBitrateKbps: 0,
-                    preferHevc: false,
-                    hevcUnsupported: true
-                );
+                SendStreamQualityPreference(requestKeyframe: false);
                 if (windowId != 0)
                     Bridge.RequestKeyframe(windowId);
             }
@@ -339,16 +364,9 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                     Phase = RemoteSessionPhase.Connected;
                     AudioPlayer.SetMuted(_isAudioMuted);
                     Bridge.SendAudioControl(enabled: !_isAudioMuted, muteHost: _muteHostSpeakers);
-                    // Send HEVC capability & initial quality preference before RequestAppList / StartSession.
+                    // Send full quality and frame-rate preference before RequestAppList / StartSession.
                     bool hevcSupported = VideoDisplayRenderer.ProbeHevcDecoderSupported();
-                    Bridge.SendStreamQuality(
-                        qualityMode: QualityMode,
-                        maxLongEdge: 0,
-                        maxFps: 0,
-                        maxBitrateKbps: 0,
-                        preferHevc: PreferHevc && hevcSupported,
-                        hevcUnsupported: !hevcSupported
-                    );
+                    SendStreamQualityPreference(requestKeyframe: false);
                     if (!hevcSupported)
                         OpenUULogger.Shared.Info("VIDEO", $"[{Alias}] HEVC decoder unavailable; requested H.264 stream from host");
                     Bridge.RequestAppList();
@@ -854,10 +872,14 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         pw.SetDebugHudVisible(_showDebugHud);
         pw.SetAudioMuted(_isAudioMuted);
         pw.SetQualityMode(QualityMode);
+        pw.SetMaxFps(MaxFps);
+        pw.SetCustomBitrate(CustomBitrateKbps);
         pw.SetRemoteHostOs(_remoteHostOs);
         pw.SetHostScreenPower(_hostScreenPower);
         pw.OnToggleAudioMute = () => IsAudioMuted = !IsAudioMuted;
         pw.OnSelectQualityMode = mode => ApplyStreamQuality(mode, PreferHevc);
+        pw.OnSelectMaxFps = ApplyStreamFrameRate;
+        pw.OnSelectCustomBitrate = ApplyStreamCustomBitrate;
         pw.OnRequestHostScreenOff = targetOff => Bridge.SendHostScreenPowerRequest(targetOff);
         if (_windowToBundleId.TryGetValue(windowId, out var badgeBid) &&
             _latestBadges.TryGetValue(badgeBid, out var badgeText) &&

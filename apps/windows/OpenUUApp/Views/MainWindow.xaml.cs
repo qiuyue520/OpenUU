@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private readonly System.Windows.Threading.DispatcherTimer _connectingTickTimer;
     private SoftwareUpdateDialog? _activeUpdateDialog;
     private bool _syncingUi;
+    private bool _draggingBitrate;
     private bool _wanFormDirty;
     private string _selectedGroupFilter = FilterAll;
     private bool _isDrawerCollapsed;
@@ -89,6 +90,7 @@ public partial class MainWindow : Window
         };
         _syncingUi = true;
         InitializeComponent();
+        CustomBitrateSlider.Maximum = StreamBitrateOptions.MaxMbps;
         _syncingUi = false;
 
         if (IconCompositor.BrandSquircleIcon != null)
@@ -369,23 +371,44 @@ public partial class MainWindow : Window
             if (LanguageCombo.SelectedIndex != (int)_state.SelectedLanguage)
                 LanguageCombo.SelectedIndex = (int)_state.SelectedLanguage;
 
-            QualityAutoBtn.Style = (Style)FindResource(_state.DefaultQualityMode == 0 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
-            QualityHighBtn.Style = (Style)FindResource(_state.DefaultQualityMode == 1 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
-            QualityBalancedBtn.Style = (Style)FindResource(_state.DefaultQualityMode == 2 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
-            QualitySmoothBtn.Style = (Style)FindResource(_state.DefaultQualityMode == 3 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
-            QualityLowBtn.Style = (Style)FindResource(_state.DefaultQualityMode == 4 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
-            DefaultQualityDetailText.Text = _state.DefaultQualityMode switch
+            uint? activePreset = _state.DefaultCustomBitrateKbps == 0 ? _state.DefaultQualityMode : null;
+            QualityAutoBtn.Style = (Style)FindResource(activePreset == 0 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            QualityHighBtn.Style = (Style)FindResource(activePreset == 1 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            QualityBalancedBtn.Style = (Style)FindResource(activePreset == 2 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            QualitySmoothBtn.Style = (Style)FindResource(activePreset == 3 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            QualityLowBtn.Style = (Style)FindResource(activePreset == 4 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            QualityUltraBtn.Style = (Style)FindResource(activePreset == 5 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            QualityOriginalBtn.Style = (Style)FindResource(activePreset == 6 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            string defaultQualityDetail = _state.DefaultQualityMode switch
             {
                 1 => L10n.T("quality.high.detail"),
                 2 => L10n.T("quality.balanced.detail"),
                 3 => L10n.T("quality.smooth.detail"),
                 4 => L10n.T("quality.low.detail"),
+                5 => L10n.T("quality.ultra.detail"),
+                6 => L10n.T("quality.original.detail"),
                 _ => L10n.T("quality.auto.detail")
             };
+            if (!_draggingBitrate)
+            {
+                int mbps = _state.DefaultCustomBitrateKbps / 1_000;
+                DefaultQualityDetailText.Text = mbps > 0
+                    ? L10n.F("quality.custom_bitrate.active", mbps)
+                    : defaultQualityDetail;
+                CustomBitrateSlider.Value = mbps;
+                DefaultCustomBitrateText.Text = mbps > 0 ? $"{mbps} Mbps" : L10n.T("quality.preset_bitrate");
+            }
 
             Fps30Btn.Style = (Style)FindResource(_state.TargetFps == 30 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
             Fps45Btn.Style = (Style)FindResource(_state.TargetFps == 45 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
             Fps60Btn.Style = (Style)FindResource(_state.TargetFps == 60 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            Fps90Btn.Style = (Style)FindResource(_state.TargetFps == 90 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            Fps120Btn.Style = (Style)FindResource(_state.TargetFps == 120 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            Fps144Btn.Style = (Style)FindResource(_state.TargetFps == 144 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            DefaultStreamFps30Btn.Style = (Style)FindResource(_state.DefaultStreamMaxFps == 30 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            DefaultStreamFps60Btn.Style = (Style)FindResource(_state.DefaultStreamMaxFps == 60 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            DefaultStreamFps90Btn.Style = (Style)FindResource(_state.DefaultStreamMaxFps == 90 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            DefaultStreamFps144Btn.Style = (Style)FindResource(_state.DefaultStreamMaxFps == 144 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
 
             DynResCheck.IsChecked = _state.DynamicResolutionBoost;
             DebugHudCheck.IsChecked = _state.ShowDebugHud;
@@ -398,6 +421,9 @@ public partial class MainWindow : Window
             SilentClickCheck.IsChecked = _state.SilentClickMode;
             HoverCursorCheck.IsChecked = _state.HoverCursorSync;
             PreventSleepCheck.IsChecked = _state.PreventDisplaySleep;
+            AllowPrivacyScreenCheck.IsChecked = _state.AllowPrivacyScreen;
+            if (!PrivacyScreenMessageBox.IsKeyboardFocused && PrivacyScreenMessageBox.Text != _state.PrivacyScreenMessage)
+                PrivacyScreenMessageBox.Text = _state.PrivacyScreenMessage;
 
             if (_state.IsServiceModeActive)
             {
@@ -2225,10 +2251,41 @@ public partial class MainWindow : Window
     private void QualityBalancedBtn_Click(object sender, RoutedEventArgs e) => _state.DefaultQualityMode = 2;
     private void QualitySmoothBtn_Click(object sender, RoutedEventArgs e) => _state.DefaultQualityMode = 3;
     private void QualityLowBtn_Click(object sender, RoutedEventArgs e) => _state.DefaultQualityMode = 4;
+    private void QualityUltraBtn_Click(object sender, RoutedEventArgs e) => _state.DefaultQualityMode = 5;
+    private void QualityOriginalBtn_Click(object sender, RoutedEventArgs e) => _state.DefaultQualityMode = 6;
+
+    private void CustomBitrateSlider_DragStarted(object sender, System.Windows.Controls.Primitives.DragStartedEventArgs e)
+        => _draggingBitrate = true;
+
+    private void CustomBitrateSlider_DragCompleted(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e)
+    {
+        _draggingBitrate = false;
+        if (!e.Canceled)
+            _state.DefaultCustomBitrateKbps = (int)Math.Round(CustomBitrateSlider.Value) * 1_000;
+        SyncAllFromState();
+    }
+
+    private void CustomBitrateSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_syncingUi || !IsInitialized) return;
+        int mbps = (int)Math.Round(e.NewValue);
+        // Preview while dragging, then reconfigure the live encoder once on release.
+        if (_draggingBitrate)
+            DefaultCustomBitrateText.Text = mbps > 0 ? $"{mbps} Mbps" : L10n.T("quality.preset_bitrate");
+        else
+            _state.DefaultCustomBitrateKbps = mbps * 1_000;
+    }
 
     private void Fps30Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 30;
     private void Fps45Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 45;
     private void Fps60Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 60;
+    private void Fps90Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 90;
+    private void Fps120Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 120;
+    private void Fps144Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 144;
+    private void DefaultStreamFps30Btn_Click(object sender, RoutedEventArgs e) => _state.DefaultStreamMaxFps = 30;
+    private void DefaultStreamFps60Btn_Click(object sender, RoutedEventArgs e) => _state.DefaultStreamMaxFps = 60;
+    private void DefaultStreamFps90Btn_Click(object sender, RoutedEventArgs e) => _state.DefaultStreamMaxFps = 90;
+    private void DefaultStreamFps144Btn_Click(object sender, RoutedEventArgs e) => _state.DefaultStreamMaxFps = 144;
 
     private void QualityCheck_Changed(object sender, RoutedEventArgs e)
     {
@@ -2244,6 +2301,82 @@ public partial class MainWindow : Window
         _state.SilentClickMode = SilentClickCheck.IsChecked == true;
         _state.HoverCursorSync = HoverCursorCheck.IsChecked == true;
         _state.PreventDisplaySleep = PreventSleepCheck.IsChecked == true;
+    }
+
+    private void AllowPrivacyScreenCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_syncingUi || !IsInitialized) return;
+        _state.AllowPrivacyScreen = AllowPrivacyScreenCheck.IsChecked == true;
+    }
+
+    private async void WallpaperRow_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if ((bool)e.NewValue)
+            await UpdateWallpaperAsync(_state.Wallpaper.Load);
+        else
+            WallpaperPreview.ImageSource = null;
+    }
+
+    private async void ChooseWallpaper_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = L10n.T("privacy.choose"),
+            Filter = "JPG, PNG, BMP|*.jpg;*.jpeg;*.png;*.bmp",
+            CheckFileExists = true
+        };
+        if (picker.ShowDialog(this) != true) return;
+        var filename = picker.FileName;
+        await UpdateWallpaperAsync(() => _state.Wallpaper.Import(filename));
+    }
+
+    private async void ResetWallpaper_Click(object sender, RoutedEventArgs e)
+    {
+        await UpdateWallpaperAsync(() =>
+        {
+            _state.Wallpaper.Reset();
+            return null;
+        });
+    }
+
+    private async Task UpdateWallpaperAsync(Func<System.Windows.Media.Imaging.BitmapSource?> operation)
+    {
+        if (!WallpaperRow.IsEnabled) return;
+        WallpaperRow.IsEnabled = false;
+        try
+        {
+            var image = await Task.Run(operation);
+            if (WallpaperRow.IsVisible) WallpaperPreview.ImageSource = image;
+        }
+        catch (Exception ex)
+        {
+            var key = ex is System.IO.IOException or UnauthorizedAccessException
+                ? "privacy.save_error" : "privacy.image_error";
+            System.Windows.MessageBox.Show(this, L10n.T(key), L10n.T("privacy.wallpaper"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            ResetWallpaperButton.IsEnabled = _state.Wallpaper.Exists;
+            WallpaperRow.IsEnabled = true;
+        }
+    }
+
+    private void CommitPrivacyScreenMessage()
+    {
+        if (_syncingUi || !IsInitialized) return;
+        _state.PrivacyScreenMessage = PrivacyScreenMessageBox.Text;
+        PrivacyScreenMessageBox.Text = _state.PrivacyScreenMessage;
+    }
+
+    private void PrivacyScreenMessageBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        => CommitPrivacyScreenMessage();
+
+    private void PrivacyScreenMessageBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        CommitPrivacyScreenMessage();
+        e.Handled = true;
     }
 
     private void RelaunchAdminBtn_Click(object sender, RoutedEventArgs e) => _state.RelaunchAsAdministrator();

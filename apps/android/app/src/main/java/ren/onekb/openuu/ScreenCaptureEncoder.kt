@@ -62,18 +62,22 @@ class ScreenCaptureEncoder(
             val safeH = physH.coerceAtLeast(320)
             val longEdge = maxOf(safeW, safeH)
             val scale = if (longEdge > maxLongEdge) maxLongEdge.toFloat() / longEdge.toFloat() else 1f
-            val alignedW = (((safeW * scale).toInt() + 8) / 16 * 16).coerceIn(256, 2560)
-            val alignedH = (((safeH * scale).toInt() + 8) / 16 * 16).coerceIn(256, 2560)
+            val alignedW = (((safeW * scale).toInt() + 8) / 16 * 16).coerceIn(256, 4096)
+            val alignedH = (((safeH * scale).toInt() + 8) / 16 * 16).coerceIn(256, 4096)
             return Triple(alignedW, alignedH, scale)
         }
     }
 
     private val running = AtomicBoolean(false)
     private val pendingSyncRequest = AtomicBoolean(false)
-    private val activeBitrate = AtomicInteger(bitrateBps.coerceIn(350_000, 12_000_000))
+    private val activeBitrate = AtomicInteger(bitrateBps.coerceIn(350_000, 30_000_000))
 
     @Volatile
     var activeCodecType: Int = CODEC_H264
+        private set
+
+    @Volatile
+    var activeFps: Int = fps.coerceIn(20, 144)
         private set
 
     @Volatile
@@ -132,7 +136,7 @@ class ScreenCaptureEncoder(
     }
 
     fun updateBitrate(newBitrateBps: Int) {
-        val clamped = newBitrateBps.coerceIn(350_000, 12_000_000)
+        val clamped = newBitrateBps.coerceIn(350_000, 30_000_000)
         if (activeBitrate.getAndSet(clamped) == clamped) return
         val enc = encoder ?: return
         runCatching {
@@ -174,62 +178,68 @@ class ScreenCaptureEncoder(
             listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
         }
 
+        val targetFps = fps.coerceIn(20, 144)
+        val fpsCandidates = (listOf(targetFps, 120, 90, 60, 45, 30) + 20)
+            .filter { it <= targetFps }
+            .distinct()
         for (mime in mimeTries) {
             val isHevc = mime == MediaFormat.MIMETYPE_VIDEO_HEVC
             val candidates = buildEncoderCandidateNames(mime, width, height, hardwareOnly = isHevc)
 
-            for (candidateName in candidates) {
-                for (lowLatency in listOf(true, false)) {
-                    var mc: MediaCodec? = null
-                    var surf: Surface? = null
-                    try {
-                        mc = if (candidateName != null) {
-                            MediaCodec.createByCodecName(candidateName)
-                        } else {
-                            MediaCodec.createEncoderByType(mime)
-                        }
-                        val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                            setInteger(
-                                MediaFormat.KEY_COLOR_FORMAT,
-                                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                            )
-                            setInteger(MediaFormat.KEY_BIT_RATE, activeBitrate.get())
-                            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
-                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 180_000L)
-                            // Cap VSync frame ingestion on 90Hz/120Hz phones so encoder respects target FPS & bitrate!
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            for (candidateFps in fpsCandidates) {
+                for (candidateName in candidates) {
+                    for (lowLatency in listOf(true, false)) {
+                        var mc: MediaCodec? = null
+                        var surf: Surface? = null
+                        try {
+                            mc = if (candidateName != null) {
+                                MediaCodec.createByCodecName(candidateName)
                             } else {
-                                setFloat("max-fps-to-encoder", fps.toFloat())
+                                MediaCodec.createEncoderByType(mime)
                             }
-                            if (lowLatency) {
-                                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                            val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                                setInteger(
+                                    MediaFormat.KEY_COLOR_FORMAT,
+                                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                                )
+                                setInteger(MediaFormat.KEY_BIT_RATE, activeBitrate.get())
+                                setInteger(MediaFormat.KEY_FRAME_RATE, candidateFps)
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+                                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 180_000L)
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, candidateFps.toFloat())
+                                } else {
+                                    setFloat("max-fps-to-encoder", candidateFps.toFloat())
                                 }
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                                if (lowLatency) {
+                                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                                    }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                                    }
                                 }
                             }
+                            mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            surf = mc.createInputSurface()
+                            mc.start()
+                            encoder = mc
+                            inputSurface = surf
+                            activeCodecType = if (isHevc) CODEC_HEVC else CODEC_H264
+                            activeFps = candidateFps
+                            Log.i(
+                                TAG,
+                                "Started ${if (isHevc) "HEVC" else "H.264"} Surface encoder ${width}x${height}@${candidateFps}fps " +
+                                    "(requested ${targetFps}fps) kbps=${activeBitrate.get() / 1000} (${mc.name})"
+                            )
+                            return mc
+                        } catch (t: Throwable) {
+                            runCatching { surf?.release() }
+                            runCatching { mc?.release() }
+                            Log.w(TAG, "Encoder init attempt failed (mime=$mime, fps=$candidateFps, name=${candidateName ?: "default"}, ll=$lowLatency): ${t.message}")
                         }
-                        mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        surf = mc.createInputSurface()
-                        mc.start()
-                        encoder = mc
-                        inputSurface = surf
-                        activeCodecType = if (isHevc) CODEC_HEVC else CODEC_H264
-                        Log.i(
-                            TAG,
-                            "Started ${if (isHevc) "HEVC" else "H.264"} Surface encoder ${width}x${height}@${fps}fps " +
-                                "kbps=${activeBitrate.get() / 1000} (${mc.name})"
-                        )
-                        return mc
-                    } catch (t: Throwable) {
-                        runCatching { surf?.release() }
-                        runCatching { mc?.release() }
-                        Log.w(TAG, "Encoder init attempt failed (mime=$mime, name=${candidateName ?: "default"}, ll=$lowLatency): ${t.message}")
                     }
                 }
             }

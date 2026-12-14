@@ -386,9 +386,9 @@ object OpenUUPrivServer {
                 val reqWidth = obj.optInt("width", DEFAULT_APP_WINDOW_WIDTH)
                 val reqHeight = obj.optInt("height", DEFAULT_APP_WINDOW_HEIGHT)
                 val reqDpi = obj.optInt("dpi", activeBaseDpi)
-                val maxEdge = obj.optInt("max_long_edge", activeMaxLongEdge).coerceIn(640, 2560)
-                val fps = obj.optInt("fps", activeFps).coerceIn(20, 60)
-                val bitrate = obj.optInt("bitrate", activeBitrateBps).coerceIn(350_000, 12_000_000)
+                val maxEdge = obj.optInt("max_long_edge", activeMaxLongEdge).coerceIn(640, 4096)
+                val fps = obj.optInt("fps", activeFps).coerceIn(20, 144)
+                val bitrate = obj.optInt("bitrate", activeBitrateBps).coerceIn(350_000, 30_000_000)
                 val preferHevc = obj.optBoolean("prefer_hevc", activePreferHevc)
                 activeMaxLongEdge = maxEdge
                 activeFps = fps
@@ -417,16 +417,16 @@ object OpenUUPrivServer {
                 requestKeyframesInternal(winId)
             }
             "update_bitrate" -> {
-                val bps = obj.optInt("bitrate", 4_500_000).coerceIn(350_000, 12_000_000)
+                val bps = obj.optInt("bitrate", 4_500_000).coerceIn(350_000, 30_000_000)
                 activeBitrateBps = bps
                 synchronized(windowsLock) {
                     windowsById.values.forEach { it.encoder.updateBitrate(bps) }
                 }
             }
             "update_quality" -> {
-                val nextEdge = obj.optInt("max_long_edge", activeMaxLongEdge).coerceIn(640, 2560)
-                val nextFps = obj.optInt("fps", activeFps).coerceIn(20, 60)
-                val nextBps = obj.optInt("bitrate", activeBitrateBps).coerceIn(350_000, 12_000_000)
+                val nextEdge = obj.optInt("max_long_edge", activeMaxLongEdge).coerceIn(640, 4096)
+                val nextFps = obj.optInt("fps", activeFps).coerceIn(20, 144)
+                val nextBps = obj.optInt("bitrate", activeBitrateBps).coerceIn(350_000, 30_000_000)
                 val nextHevc = obj.optBoolean("prefer_hevc", activePreferHevc)
                 activeMaxLongEdge = nextEdge
                 activeFps = nextFps
@@ -601,8 +601,8 @@ object OpenUUPrivServer {
             chosen
         }
 
-        // Nominal 2x logical size stays anchored to 1920/2240 cap so lowering quality never shrinks windows!
-        val nominalCap = if (isFullDesktop) 1920 else 2240
+        // Normal profiles keep the familiar logical window size; Ultra/Original can request up to 4K.
+        val nominalCap = maxOf(if (isFullDesktop) 1920 else 2240, maxLongEdge.coerceIn(640, 4096))
         val (nominalW, nominalH, nominalScale) = ScreenCaptureEncoder.computeAlignedEncodeSizeWithScale(
             rawDesiredW,
             rawDesiredH,
@@ -610,10 +610,12 @@ object OpenUUPrivServer {
         )
         val baseDpi = kotlin.math.round(rawBaseDpi * nominalScale).toInt().coerceIn(140, 480)
 
+        val requestedEdge = maxLongEdge.coerceIn(640, nominalCap)
         val candidateEdges = buildList {
-            add(maxLongEdge.coerceIn(640, nominalCap))
-            if (maxLongEdge > 1600) add(1600)
-            if (maxLongEdge > 1280) add(1280)
+            add(requestedEdge)
+            listOf(3200, 2560, 1920, 1600, 1280).forEach { fallbackEdge ->
+                if (fallbackEdge < requestedEdge) add(fallbackEdge)
+            }
         }.distinct()
 
         var startedEncoder: ScreenCaptureEncoder? = null
@@ -634,8 +636,8 @@ object OpenUUPrivServer {
                 height = candH,
                 reportedWidth = nominalW,
                 reportedHeight = nominalH,
-                fps = fps.coerceIn(20, 60),
-                bitrateBps = bitrateBps.coerceIn(350_000, 12_000_000),
+                fps = fps.coerceIn(20, 144),
+                bitrateBps = bitrateBps.coerceIn(350_000, 30_000_000),
                 preferHevc = preferHevc,
                 useSyntheticFrames = false,
                 onEncodedPacket = { codec, flags, ptsUs, w, h, bytes ->
@@ -816,8 +818,8 @@ object OpenUUPrivServer {
         val snapshot = synchronized(windowsLock) { windowsById.values.toList() }
         if (snapshot.isEmpty()) return
         val targetMaxEdge = activeMaxLongEdge
-        val targetFps = activeFps.coerceIn(20, 60)
-        val targetBps = activeBitrateBps.coerceIn(350_000, 12_000_000)
+        val targetFps = activeFps.coerceIn(20, 144)
+        val targetBps = activeBitrateBps.coerceIn(350_000, 30_000_000)
         val targetHevc = activePreferHevc
 
         for (win in snapshot) {
@@ -886,10 +888,11 @@ object OpenUUPrivServer {
         val desiredPhysW = reqLogicalW.coerceIn(200, 1920) * 2
         val desiredPhysH = reqLogicalH.coerceIn(200, 1920) * 2
         val rawBaseDpi = reqBaseDpi.takeIf { it in 180..400 } ?: existing.baseDpi
+        val nominalCap = maxOf(2240, activeMaxLongEdge.coerceIn(640, 4096))
         val (nominalW, nominalH, nominalScale) = ScreenCaptureEncoder.computeAlignedEncodeSizeWithScale(
             desiredPhysW,
             desiredPhysH,
-            2240
+            nominalCap
         )
         val baseDpi = kotlin.math.round(rawBaseDpi * nominalScale).toInt().coerceIn(140, 440)
 
@@ -899,9 +902,12 @@ object OpenUUPrivServer {
         var newH = existing.height
         var newDpi = existing.dpi
 
+        val requestedEdge = activeMaxLongEdge.coerceIn(640, nominalCap)
         val candidateEdges = buildList {
-            add(activeMaxLongEdge.coerceIn(640, 2240))
-            if (activeMaxLongEdge > 1600) add(1600)
+            add(requestedEdge)
+            listOf(3200, 2560, 1920, 1600, 1280).forEach { fallbackEdge ->
+                if (fallbackEdge < requestedEdge) add(fallbackEdge)
+            }
         }.distinct()
 
         for (maxEdge in candidateEdges) {
@@ -924,7 +930,7 @@ object OpenUUPrivServer {
                 height = candH,
                 reportedWidth = nominalW,
                 reportedHeight = nominalH,
-                fps = activeFps.coerceIn(20, 60),
+                fps = activeFps.coerceIn(20, 144),
                 bitrateBps = activeBitrateBps,
                 preferHevc = activePreferHevc,
                 useSyntheticFrames = false,

@@ -40,6 +40,9 @@ OPENUU_MEDIA_API void openuu_encoder_destroy(OpenUUWinEncoder *enc);
 
 OPENUU_MEDIA_API void openuu_encoder_force_keyframe(OpenUUWinEncoder *enc);
 
+/// Device-specific maximum in bits/s, or INT32_MAX if the encoder reports no limit.
+OPENUU_MEDIA_API int32_t openuu_encoder_bitrate_limit(OpenUUWinEncoder *enc);
+
 OPENUU_MEDIA_API int32_t openuu_encoder_set_bitrate(OpenUUWinEncoder *enc, int32_t bitrate_bps, int32_t fps);
 
 /// Encode a top-down BGRA32 frame into Annex-B NALUs.

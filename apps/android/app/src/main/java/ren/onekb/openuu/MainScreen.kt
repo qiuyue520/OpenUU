@@ -23,6 +23,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1548,6 +1550,9 @@ private fun SettingsAndLogsSheet(
     val identity by viewModel.identity.collectAsState()
     val logs by viewModel.logs.collectAsState()
     val streamQualityPreset by viewModel.streamQualityPreset.collectAsState()
+    val streamFrameRate by viewModel.streamFrameRate.collectAsState()
+    val streamCustomBitrateEnabled by viewModel.streamCustomBitrateEnabled.collectAsState()
+    val streamCustomBitrateKbps by viewModel.streamCustomBitrateKbps.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var coordUrl by remember(identity.wanConfig) { mutableStateOf(identity.wanConfig.coordUrl) }
@@ -1873,24 +1878,53 @@ private fun SettingsAndLogsSheet(
                 ) {
                     Text(tr("settings.default_quality"), style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(BgObsidian)
-                            .padding(2.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(tr("quality.fps_label"), fontSize = 11.sp, color = TextSecondary)
+                        Row(
+                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).background(BgObsidian).padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            StreamFrameRate.entries.forEach { frameRate ->
+                                val selected = streamFrameRate == frameRate
+                                Surface(
+                                    onClick = { viewModel.setStreamFrameRate(frameRate) },
+                                    color = if (selected) SurfaceElevated else Color.Transparent,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = if (selected) BorderStroke(0.5.dp, BorderHairline) else null,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "${frameRate.label} ${tr("quality.fps_unit")}",
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) TextPrimary else TextSecondary,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                            .clip(RoundedCornerShape(8.dp)).background(BgObsidian).padding(2.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         StreamQualityPreset.entries.forEach { preset ->
-                            val selected = streamQualityPreset == preset
+                            val selected = !streamCustomBitrateEnabled && streamQualityPreset == preset
                             Surface(
                                 onClick = { viewModel.setStreamQualityPreset(preset) },
                                 color = if (selected) SurfaceElevated else Color.Transparent,
                                 shape = RoundedCornerShape(6.dp),
                                 border = if (selected) BorderStroke(0.5.dp, BorderHairline) else null,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.widthIn(min = 60.dp)
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -1904,10 +1938,16 @@ private fun SettingsAndLogsSheet(
                             }
                         }
                     }
-                    Text(
-                        text = streamQualityPreset.detailLabel,
-                        fontSize = 11.sp,
-                        color = TextSecondary
+                    if (!streamCustomBitrateEnabled) {
+                        Text(streamQualityPreset.detailLabel, fontSize = 11.sp, color = TextSecondary)
+                    }
+                    StreamBitrateControl(
+                        enabled = streamCustomBitrateEnabled,
+                        bitrateKbps = streamCustomBitrateKbps,
+                        onEnabled = viewModel::setStreamCustomBitrateEnabled,
+                        onBitrateKbps = viewModel::setStreamCustomBitrateKbps,
+                        textColor = TextPrimary,
+                        mutedColor = TextSecondary
                     )
                 }
             }
@@ -1918,6 +1958,7 @@ private fun SettingsAndLogsSheet(
             val winDensityPct by viewModel.windowDensityPercent.collectAsState()
             val heightPolicy by viewModel.heightOverflowPolicy.collectAsState()
             val deferRestore by viewModel.deferRestoreUntilDisconnect.collectAsState()
+            val autoOpenFullDesktop by viewModel.autoOpenFullDesktop.collectAsState()
             val followRotate by viewModel.followOrientationResize.collectAsState()
             val gracePreset by viewModel.disconnectGracePreset.collectAsState()
             val excludedApps by viewModel.layoutExcludedBundleIds.collectAsState()
@@ -1933,6 +1974,18 @@ private fun SettingsAndLogsSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(tr("snug.section_title"), style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(tr("settings.auto_full_desktop"), fontSize = 12.5.sp,
+                            color = TextPrimary, modifier = Modifier.weight(1f))
+                        Switch(checked = autoOpenFullDesktop,
+                            onCheckedChange = viewModel::setAutoOpenFullDesktop)
+                    }
+                    Text(tr("settings.auto_full_desktop_hint"), fontSize = 11.sp, color = TextSecondary)
 
                     // Default Window Layout Mode
                     Text(tr("snug.default_layout"), fontSize = 12.sp, color = TextSecondary)

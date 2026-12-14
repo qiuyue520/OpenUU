@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         xmlns:views="clr-namespace:OpenUU.Views"
+        xmlns:service="clr-namespace:OpenUU.Service"
         Title="OpenUU"
         Width="960" Height="640"
         MinWidth="880" MinHeight="590"
@@ -49,7 +50,7 @@
                                    FontWeight="Bold"
                                    Foreground="{StaticResource TextPrimary}" />
                         <TextBlock x:Name="SidebarVersionText"
-                                   Text="v0.11.0"
+                                   Text="v0.16.0"
                                    FontSize="10"
                                    FontFamily="Consolas"
                                    Foreground="{StaticResource TextSecondary}"
@@ -1354,22 +1355,48 @@
                                 <TextBlock Text="{DynamicResource L_sec_capture_title}" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" Margin="0,0,0,14" />
 
                                 <StackPanel Margin="0,0,0,12">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="{DynamicResource L_sec_default_quality_label}" MinWidth="132" Margin="0,0,8,0" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource TextPrimary}" />
-                                        <Button x:Name="QualityAutoBtn" Content="{DynamicResource L_quality_auto}" Margin="0,0,6,0" Padding="11,6" Click="QualityAutoBtn_Click" />
-                                        <Button x:Name="QualityHighBtn" Content="{DynamicResource L_quality_high}" Margin="0,0,6,0" Padding="11,6" Click="QualityHighBtn_Click" />
-                                        <Button x:Name="QualityBalancedBtn" Content="{DynamicResource L_quality_balanced}" Margin="0,0,6,0" Padding="11,6" Click="QualityBalancedBtn_Click" />
-                                        <Button x:Name="QualitySmoothBtn" Content="{DynamicResource L_quality_smooth}" Margin="0,0,6,0" Padding="11,6" Click="QualitySmoothBtn_Click" />
-                                        <Button x:Name="QualityLowBtn" Content="{DynamicResource L_quality_low}" Padding="11,6" Click="QualityLowBtn_Click" />
+                                    <TextBlock Text="{DynamicResource L_sec_default_quality_label}" FontSize="13" Foreground="{StaticResource TextPrimary}" />
+                                    <WrapPanel Margin="0,6,0,0">
+                                        <Button x:Name="QualityAutoBtn" Content="{DynamicResource L_quality_auto}" Margin="0,0,6,6" Padding="11,6" Click="QualityAutoBtn_Click" />
+                                        <Button x:Name="QualityHighBtn" Content="{DynamicResource L_quality_high}" Margin="0,0,6,6" Padding="11,6" Click="QualityHighBtn_Click" />
+                                        <Button x:Name="QualityBalancedBtn" Content="{DynamicResource L_quality_balanced}" Margin="0,0,6,6" Padding="11,6" Click="QualityBalancedBtn_Click" />
+                                        <Button x:Name="QualitySmoothBtn" Content="{DynamicResource L_quality_smooth}" Margin="0,0,6,6" Padding="11,6" Click="QualitySmoothBtn_Click" />
+                                        <Button x:Name="QualityLowBtn" Content="{DynamicResource L_quality_low}" Margin="0,0,6,6" Padding="11,6" Click="QualityLowBtn_Click" />
+                                        <Button x:Name="QualityUltraBtn" Content="{DynamicResource L_quality_ultra}" Margin="0,0,6,6" Padding="11,6" Click="QualityUltraBtn_Click" />
+                                        <Button x:Name="QualityOriginalBtn" Content="{DynamicResource L_quality_original}" Margin="0,0,6,6" Padding="11,6" Click="QualityOriginalBtn_Click" />
+                                    </WrapPanel>
+                                    <TextBlock x:Name="DefaultQualityDetailText" Margin="0,0,0,0" FontSize="11.5" Foreground="{StaticResource TextSecondary}" />
+                                    <StackPanel Margin="0,6,0,0">
+                                        <Grid Margin="0,0,0,4">
+                                            <TextBlock Text="{DynamicResource L_quality_custom_bitrate}" FontSize="12" Foreground="{StaticResource TextPrimary}" />
+                                            <TextBlock x:Name="DefaultCustomBitrateText" HorizontalAlignment="Right" FontSize="11.5" Foreground="{StaticResource TextSecondary}" />
+                                        </Grid>
+                                        <Slider x:Name="CustomBitrateSlider" Minimum="0" TickFrequency="1" IsSnapToTickEnabled="True"
+                                                Thumb.DragStarted="CustomBitrateSlider_DragStarted" Thumb.DragCompleted="CustomBitrateSlider_DragCompleted"
+                                                ValueChanged="CustomBitrateSlider_ValueChanged" ToolTip="{DynamicResource L_quality_custom_bitrate_detail}" />
                                     </StackPanel>
-                                    <TextBlock x:Name="DefaultQualityDetailText" Margin="140,4,0,0" FontSize="11.5" Foreground="{StaticResource TextSecondary}" />
                                 </StackPanel>
 
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                                    <TextBlock Text="{DynamicResource L_sec_max_fps_label}" MinWidth="132" Margin="0,0,8,0" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource TextPrimary}" />
-                                    <Button x:Name="Fps30Btn" Content="{DynamicResource L_sec_fps30}" Margin="0,0,8,0" Padding="12,6" Click="Fps30Btn_Click" />
-                                    <Button x:Name="Fps45Btn" Content="{DynamicResource L_sec_fps45}" Margin="0,0,8,0" Padding="12,6" Click="Fps45Btn_Click" />
-                                    <Button x:Name="Fps60Btn" Content="{DynamicResource L_sec_fps60}" Padding="12,6" Click="Fps60Btn_Click" />
+                                <StackPanel Margin="0,0,0,12">
+                                    <TextBlock Text="{DynamicResource L_sec_max_fps_label}" FontSize="13" Foreground="{StaticResource TextPrimary}" />
+                                    <WrapPanel Margin="0,6,0,0">
+                                        <Button x:Name="Fps30Btn" Content="30 FPS" Margin="0,0,8,6" Padding="12,6" Click="Fps30Btn_Click" />
+                                        <Button x:Name="Fps45Btn" Content="45 FPS" Margin="0,0,8,6" Padding="12,6" Click="Fps45Btn_Click" />
+                                        <Button x:Name="Fps60Btn" Content="60 FPS" Margin="0,0,8,6" Padding="12,6" Click="Fps60Btn_Click" />
+                                        <Button x:Name="Fps90Btn" Content="90 FPS" Margin="0,0,8,6" Padding="12,6" Click="Fps90Btn_Click" />
+                                        <Button x:Name="Fps120Btn" Content="120 FPS" Margin="0,0,8,6" Padding="12,6" Click="Fps120Btn_Click" />
+                                        <Button x:Name="Fps144Btn" Content="144 FPS" Margin="0,0,8,6" Padding="12,6" Click="Fps144Btn_Click" />
+                                    </WrapPanel>
+                                </StackPanel>
+
+                                <StackPanel Margin="0,0,0,12">
+                                    <TextBlock Text="{DynamicResource L_sec_default_client_fps_label}" FontSize="13" Foreground="{StaticResource TextPrimary}" />
+                                    <WrapPanel Margin="0,6,0,0">
+                                        <Button x:Name="DefaultStreamFps30Btn" Content="30 FPS" Margin="0,0,8,6" Padding="12,6" Click="DefaultStreamFps30Btn_Click" />
+                                        <Button x:Name="DefaultStreamFps60Btn" Content="60 FPS" Margin="0,0,8,6" Padding="12,6" Click="DefaultStreamFps60Btn_Click" />
+                                        <Button x:Name="DefaultStreamFps90Btn" Content="90 FPS" Margin="0,0,8,6" Padding="12,6" Click="DefaultStreamFps90Btn_Click" />
+                                        <Button x:Name="DefaultStreamFps144Btn" Content="144 FPS" Margin="0,0,8,6" Padding="12,6" Click="DefaultStreamFps144Btn_Click" />
+                                    </WrapPanel>
                                 </StackPanel>
 
                                 <CheckBox x:Name="DynResCheck"
@@ -1459,6 +1486,63 @@
                                               Checked="QualityCheck_Changed"
                                               Unchecked="QualityCheck_Changed" />
                                 </WrapPanel>
+
+                                <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,6,0,12" />
+                                <CheckBox x:Name="AllowPrivacyScreenCheck"
+                                          Style="{StaticResource ModernToggleSwitchStyle}"
+                                          Content="{DynamicResource L_sec_allow_privacy_screen}"
+                                          FontSize="12.5"
+                                          Checked="AllowPrivacyScreenCheck_Changed"
+                                          Unchecked="AllowPrivacyScreenCheck_Changed" />
+                                <TextBlock Text="{DynamicResource L_sec_privacy_screen_hint}"
+                                           Foreground="{StaticResource TextSecondary}" FontSize="11.5"
+                                           TextWrapping="Wrap" Margin="0,5,0,8" />
+                                <Grid x:Name="WallpaperRow" Margin="0,6,0,14"
+                                      IsVisibleChanged="WallpaperRow_IsVisibleChanged">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Width="144" Height="81" CornerRadius="8" Margin="0,0,14,0"
+                                            VerticalAlignment="Center" Background="#0C111C">
+                                        <Grid>
+                                            <Border CornerRadius="8">
+                                                <Border.Background>
+                                                    <ImageBrush x:Name="WallpaperPreview" Stretch="UniformToFill" />
+                                                </Border.Background>
+                                            </Border>
+                                            <Border Background="#CC0C111C" Padding="9,4" CornerRadius="6"
+                                                    VerticalAlignment="Center" HorizontalAlignment="Center">
+                                                <TextBlock Text="OpenUU" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                        <TextBlock Text="{DynamicResource L_privacy_wallpaper}" FontWeight="SemiBold"
+                                                   FontSize="12.5" Foreground="{StaticResource TextPrimary}" />
+                                        <TextBlock Text="{DynamicResource L_privacy_wallpaper_hint}" TextWrapping="Wrap"
+                                                   Margin="0,4,0,8" FontSize="11.5" Foreground="{StaticResource TextSecondary}" />
+                                        <WrapPanel>
+                                            <Button Content="{DynamicResource L_privacy_choose}" Padding="12,5"
+                                                    Margin="0,0,8,2" FontSize="12" Style="{StaticResource PrimaryButtonStyle}"
+                                                    Click="ChooseWallpaper_Click" />
+                                            <Button x:Name="ResetWallpaperButton" Content="{DynamicResource L_privacy_reset}"
+                                                    IsEnabled="False" Padding="12,5" FontSize="12"
+                                                    Style="{StaticResource SecondaryButtonStyle}" Click="ResetWallpaper_Click" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Grid>
+                                <DockPanel>
+                                    <TextBlock Text="{DynamicResource L_sec_privacy_screen_message}"
+                                               VerticalAlignment="Center" FontSize="12"
+                                               Foreground="{StaticResource TextPrimary}" Margin="0,0,10,0" />
+                                    <TextBox x:Name="PrivacyScreenMessageBox"
+                                             AutomationProperties.Name="{DynamicResource L_sec_privacy_screen_message}"
+                                             MaxLength="{x:Static service:ServiceHostConfigModel.PrivacyMessageMaxLength}"
+                                             IsEnabled="{Binding IsChecked, ElementName=AllowPrivacyScreenCheck}"
+                                             LostKeyboardFocus="PrivacyScreenMessageBox_LostKeyboardFocus"
+                                             KeyDown="PrivacyScreenMessageBox_KeyDown" />
+                                </DockPanel>
                             </StackPanel>
                         </Border>
 

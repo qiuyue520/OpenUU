@@ -2,6 +2,7 @@ package ren.onekb.openuu
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
@@ -20,6 +21,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
@@ -216,6 +218,21 @@ class MainActivity : ComponentActivity() {
                     ) && (isLandscape || manualFullscreen)
 
                 val rootView = LocalView.current
+
+                // Restore rotation settings when leaving the connected workspace.
+                val remoteOpen = selectedTab == MainTab.REMOTE && connectionPhase.isConnected
+                LaunchedEffect(remoteOpen, selectedWindowId) {
+                    if (remoteOpen && selectedWindowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID) {
+                        viewModel.setAutoDesktopImmersiveFullscreen(true)
+                    }
+                }
+                DisposableEffect(remoteOpen) {
+                    val previous = requestedOrientation
+                    if (remoteOpen) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    onDispose {
+                        if (remoteOpen) requestedOrientation = previous
+                    }
+                }
 
                 DisposableEffect(connectionPhase.isConnected) {
                     if (connectionPhase.isConnected) {

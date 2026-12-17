@@ -12,7 +12,9 @@ internal sealed class LocalInputGuard : IDisposable
     private const int WhKeyboardLl = 13;
     private const int WhMouseLl = 14;
     private const int WmKeydown = 0x0100;
+    private const int WmKeyup = 0x0101;
     private const int WmSyskeydown = 0x0104;
+    private const int WmSyskeyup = 0x0105;
     private const uint LlkhfInjected = 0x00000010;
     private const uint LlmhfInjected = 0x00000001;
     private const int VkControl = 0x11;
@@ -26,6 +28,7 @@ internal sealed class LocalInputGuard : IDisposable
     private const int VkRshift = 0xA1;
     private const int VkF12 = 0x7B;
     private readonly object _sync = new();
+    private readonly HashSet<uint> _physicalModifiers = new(9);
     private readonly NativeMethods.HookProc _keyboardCallback;
     private readonly NativeMethods.HookProc _mouseCallback;
     private Action? _onEmergencyExit;
@@ -81,6 +84,7 @@ internal sealed class LocalInputGuard : IDisposable
         {
             RemoveHooks();
             _enabled = false;
+            _physicalModifiers.Clear();
             _emergencyDown = false;
             _onEmergencyExit = null;
             _onFailure = null;
@@ -114,6 +118,15 @@ internal sealed class LocalInputGuard : IDisposable
             return Native.CallNextHookEx(_keyboardHook, code, wParam, lParam);
 
         bool down = wParam == (IntPtr)WmKeydown || wParam == (IntPtr)WmSyskeydown;
+        bool up = wParam == (IntPtr)WmKeyup || wParam == (IntPtr)WmSyskeyup;
+        // Suppressed keystrokes can be absent from GetAsyncKeyState. Track the
+        // physical modifiers here, keeping the two sides independent.
+        if (data.VkCode is VkControl or VkLcontrol or VkRcontrol
+            or VkMenu or VkLmenu or VkRmenu or VkShift or VkLshift or VkRshift)
+        {
+            if (down) _physicalModifiers.Add(data.VkCode);
+            if (up) _physicalModifiers.Remove(data.VkCode);
+        }
         if (down && data.VkCode == VkF12 && ModifierDown(VkControl, VkLcontrol, VkRcontrol)
             && ModifierDown(VkMenu, VkLmenu, VkRmenu) && ModifierDown(VkShift, VkLshift, VkRshift)
             && !_emergencyDown)
@@ -123,7 +136,7 @@ internal sealed class LocalInputGuard : IDisposable
             // The handler removes the hooks synchronously. Ignore this key's tail.
             return (IntPtr)1;
         }
-        if (!down && data.VkCode == VkF12) _emergencyDown = false;
+        if (up && data.VkCode == VkF12) _emergencyDown = false;
         return (IntPtr)1;
     }
 
@@ -138,10 +151,8 @@ internal sealed class LocalInputGuard : IDisposable
         return (IntPtr)1;
     }
 
-    private bool ModifierDown(int generic, int left, int right) =>
-        (Native.GetAsyncKeyState(generic) & 0x8000) != 0
-        || (Native.GetAsyncKeyState(left) & 0x8000) != 0
-        || (Native.GetAsyncKeyState(right) & 0x8000) != 0;
+    private bool ModifierDown(uint generic, uint left, uint right) =>
+        _physicalModifiers.Contains(generic) || _physicalModifiers.Contains(left) || _physicalModifiers.Contains(right);
 
     private void InvokeHandler(Action? handler)
     {
@@ -163,7 +174,6 @@ internal sealed class LocalInputGuard : IDisposable
             IntPtr SetWindowsHookEx(int idHook, HookProc callback, IntPtr module, uint threadId);
             bool UnhookWindowsHookEx(IntPtr hook);
             IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
-            short GetAsyncKeyState(int virtualKey);
         }
 
         internal sealed class Win32Api : Api
@@ -173,7 +183,6 @@ internal sealed class LocalInputGuard : IDisposable
             public bool UnhookWindowsHookEx(IntPtr hook) => UnhookWindowsHookExNative(hook);
             public IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam) =>
                 CallNextHookExNative(hook, code, wParam, lParam);
-            public short GetAsyncKeyState(int virtualKey) => GetAsyncKeyStateNative(virtualKey);
 
             [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
             private static extern IntPtr SetWindowsHookExNative(int idHook, HookProc callback, IntPtr module, uint threadId);
@@ -181,8 +190,6 @@ internal sealed class LocalInputGuard : IDisposable
             private static extern bool UnhookWindowsHookExNative(IntPtr hook);
             [DllImport("user32.dll", EntryPoint = "CallNextHookEx")]
             private static extern IntPtr CallNextHookExNative(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
-            [DllImport("user32.dll", EntryPoint = "GetAsyncKeyState")]
-            private static extern short GetAsyncKeyStateNative(int virtualKey);
         }
 
         [StructLayout(LayoutKind.Sequential)]

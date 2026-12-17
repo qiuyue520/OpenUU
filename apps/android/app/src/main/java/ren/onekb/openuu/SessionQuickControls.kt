@@ -73,6 +73,24 @@ internal fun formatSessionBytes(bytes: Long): String {
     return String.format(Locale.US, "%.2f %s", value.toDouble() / divisor, suffix)
 }
 
+internal fun privacyStatusKey(
+    privacy: ControlEvent.HostScreenPowerState?,
+    pending: Boolean,
+    remembered: Boolean,
+    unconfirmed: Boolean
+): String? = when {
+    pending -> "rail.privacy.pending"
+    unconfirmed -> "rail.privacy.unconfirmed"
+    privacy?.statusHint == "privacy.local" -> "rail.privacy.local"
+    privacy?.statusHint == "privacy.failed" -> "rail.privacy.failed"
+    privacy?.statusHint == "privacy.waiting" -> "rail.privacy.waiting"
+    privacy?.screenOffActive == true -> if (remembered) "rail.privacy.remembered" else "rail.privacy.active"
+    privacy?.supported != true -> "rail.privacy.unsupported"
+    !privacy.allowedByHost -> "rail.privacy.off"
+    remembered -> "rail.privacy.failed"
+    else -> null
+}
+
 @Composable
 internal fun SessionQuickControls(
     traffic: () -> Pair<Long, Boolean>,
@@ -85,7 +103,9 @@ internal fun SessionQuickControls(
     onDisconnect: () -> Unit,
     onMore: () -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    remembered: Boolean = false,
+    unconfirmed: Boolean = false
 ) {
     var usage by remember { mutableStateOf(traffic()) }
     LaunchedEffect(Unit) {
@@ -94,16 +114,10 @@ internal fun SessionQuickControls(
             usage = traffic()
         }
     }
-    val active = privacy?.screenOffActive == true
+    val waiting = privacy?.statusHint == "privacy.waiting"
+    val requested = privacy?.screenOffActive == true || waiting
     val enabled = privacy?.supported == true && privacy.allowedByHost
-    val status = when {
-        pending -> "rail.privacy.pending"
-        privacy?.statusHint == "privacy.failed" -> "rail.privacy.failed"
-        active -> "rail.privacy.active"
-        privacy?.supported != true -> "rail.privacy.unsupported"
-        !enabled -> "rail.privacy.off"
-        else -> null
-    }
+    val status = privacyStatusKey(privacy, pending, remembered, unconfirmed)
 
     Box(modifier) {
         Box(Modifier.matchParentSize().background(Color(0x52000000)).clickable(
@@ -145,8 +159,8 @@ internal fun SessionQuickControls(
                     Tile(if (sound) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
                         tr("rail.sound"), sound, action = onSound)
                     if (windows) {
-                        Tile(Icons.Rounded.VisibilityOff, tr("rail.privacy"), active,
-                            !pending && (enabled || active)) { onPrivacy(!active) }
+                        Tile(if (waiting) Icons.Rounded.Schedule else Icons.Rounded.VisibilityOff,
+                            tr("rail.privacy"), requested, !pending && enabled) { onPrivacy(!requested) }
                     }
                 }
                 if (windows && status != null) {

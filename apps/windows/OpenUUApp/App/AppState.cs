@@ -450,19 +450,21 @@ public sealed class AppState : ObservableBase, IDisposable
         }
     }
 
-    private bool _preventDisplaySleep = true;
-    public bool PreventDisplaySleep
+    private bool _preventSystemSleep = true;
+    private long _lastSleepEditTickMs;
+    public bool PreventSystemSleep
     {
-        get => _preventDisplaySleep;
+        get => _preventSystemSleep;
         set
         {
-            if (SetField(ref _preventDisplaySleep, value))
+            if (SetField(ref _preventSystemSleep, value))
             {
                 if (IsHostRunning && !IsServiceModeActive)
                     SleepPreventer.SetEnabled(value);
                 _prefs.PreventSleep = value;
                 SavePrefs();
-                PushServicePatchIfActive(new ServiceHostConfigPatch { PreventDisplaySleep = value });
+                if (!_suppressServicePush) _lastSleepEditTickMs = Environment.TickCount64;
+                PushServicePatchIfActive(new ServiceHostConfigPatch { PreventSystemSleep = value });
             }
         }
     }
@@ -824,7 +826,7 @@ public sealed class AppState : ObservableBase, IDisposable
         _quickConnectPassword = _prefs.ClientPin;
         _silentClickMode = _prefs.SilentClick;
         _hoverCursorSync = _prefs.HoverCursor;
-        _preventDisplaySleep = _prefs.PreventSleep;
+        _preventSystemSleep = _prefs.PreventSleep;
         _clipboardSyncEnabled = _prefs.ClipboardSync;
         _notificationSyncEnabled = _prefs.NotificationSync;
         _remoteAudioEnabled = _prefs.RemoteAudioSync;
@@ -1650,7 +1652,7 @@ public sealed class AppState : ObservableBase, IDisposable
         HostPin = res.Value.Pin;
         OnPropertyChanged(nameof(MaskedHostPin));
         IsHostRunning = true;
-        if (_preventDisplaySleep)
+        if (_preventSystemSleep)
             SleepPreventer.SetEnabled(true);
         RefreshIdentitySnapshot();
         StateMutated?.Invoke();
@@ -1783,7 +1785,7 @@ public sealed class AppState : ObservableBase, IDisposable
         NotificationSyncEnabled = _notificationSyncEnabled,
         SilentClickMode = _silentClickMode,
         HoverCursorSync = _hoverCursorSync,
-        PreventDisplaySleep = _preventDisplaySleep,
+        PreventSystemSleep = _preventSystemSleep,
         AppLanguage = L10n.Selection.ToCode(),
         WanConfig = CurrentWanConfigModel()
     };
@@ -1920,6 +1922,9 @@ public sealed class AppState : ObservableBase, IDisposable
             HostPort = st.HostPort > 0 ? st.HostPort : (ushort)39481;
             AutoStartHostOnLaunch = st.AutoStartHost;
 
+            if (st.PreventSystemSleep is bool preventSleep && Environment.TickCount64 - _lastSleepEditTickMs >= 2000)
+                PreventSystemSleep = preventSleep;
+
             // A response already in flight may predate a local edit. Older services omit both fields.
             if (Environment.TickCount64 - _lastPrivacyEditTickMs >= 2000)
             {
@@ -2043,7 +2048,7 @@ public sealed class AppState : ObservableBase, IDisposable
             seededCfg.NotificationSyncEnabled = _notificationSyncEnabled;
             seededCfg.SilentClickMode = _silentClickMode;
             seededCfg.HoverCursorSync = _hoverCursorSync;
-            seededCfg.PreventDisplaySleep = _preventDisplaySleep;
+            seededCfg.PreventSystemSleep = _preventSystemSleep;
             seededCfg.AppLanguage = L10n.Selection.ToCode();
             seededCfg.WanConfig = CurrentWanConfigModel();
             ServiceHostConfigStore.Save(OpenUUServiceConstants.ServiceHostConfigPath, seededCfg);

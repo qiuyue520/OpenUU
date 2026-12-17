@@ -1,8 +1,8 @@
 namespace OpenUU.Shared;
 
 /// <summary>
-/// Prevents Windows display sleep and idle system sleep while OpenUU Host is sharing windows
-/// (Windows counterpart to macOS IOKit <c>SleepPreventer</c>).
+/// Keep the host reachable during idle time. Display power always follows Windows.
+/// Acquire and release on the same host dispatcher thread.
 /// </summary>
 public sealed class SleepPreventer : IDisposable
 {
@@ -11,27 +11,13 @@ public sealed class SleepPreventer : IDisposable
     public void SetEnabled(bool enabled)
     {
         if (enabled == _isActive) return;
-        _isActive = enabled;
-        if (enabled)
-        {
-            Win32Interop.SetThreadExecutionState(
-                Win32Interop.ES_CONTINUOUS |
-                Win32Interop.ES_DISPLAY_REQUIRED |
-                Win32Interop.ES_SYSTEM_REQUIRED
-            );
-        }
+        uint flags = Win32Interop.ES_CONTINUOUS;
+        if (enabled) flags |= Win32Interop.ES_SYSTEM_REQUIRED;
+        if (Win32Interop.SetThreadExecutionState(flags) != 0)
+            _isActive = enabled;
         else
-        {
-            Win32Interop.SetThreadExecutionState(Win32Interop.ES_CONTINUOUS);
-        }
+            OpenUULogger.Shared.Warn("POWER", $"Could not update idle sleep prevention (enabled={enabled}).");
     }
 
-    public void Dispose()
-    {
-        if (_isActive)
-        {
-            _isActive = false;
-            Win32Interop.SetThreadExecutionState(Win32Interop.ES_CONTINUOUS);
-        }
-    }
+    public void Dispose() => SetEnabled(false);
 }

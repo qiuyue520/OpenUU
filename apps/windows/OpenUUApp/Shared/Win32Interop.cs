@@ -105,7 +105,6 @@ public static class Win32Interop
     // Power management
     internal const uint ES_CONTINUOUS = 0x80000000;
     internal const uint ES_SYSTEM_REQUIRED = 0x00000001;
-    internal const uint ES_DISPLAY_REQUIRED = 0x00000002;
 
     // IME constants
     internal const uint CFS_POINT = 0x0002;

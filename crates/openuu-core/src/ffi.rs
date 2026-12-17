@@ -861,6 +861,7 @@ enum ControlEventJson {
         rtt_ms: u32,
         remote_addr: String,
         peer_os: String,
+        peer_device_id: String,
         physical_lan: bool,
     },
     MobileViewport {
@@ -1187,6 +1188,7 @@ fn attach_session_callbacks(
             rtt_ms: initial_link.rtt_ms,
             remote_addr: initial_link.remote_addr.clone(),
             peer_os: peer_os_str.clone(),
+            peer_device_id: session.peer_device_id().to_owned(),
             physical_lan: initial_link.physical_lan,
         },
     );
@@ -1347,6 +1349,7 @@ fn attach_session_callbacks(
                         rtt_ms: cur.rtt_ms,
                         remote_addr: cur.remote_addr,
                         peer_os: peer_os_str.clone(),
+                        peer_device_id: session.peer_device_id().to_owned(),
                         physical_lan: cur.physical_lan,
                     },
                 );
@@ -6520,6 +6523,7 @@ mod tests {
             };
             let ticket_c = CString::new(iroh_only_ticket.encode().unwrap()).unwrap();
             let pin_c = CString::new(pin).unwrap();
+            let (phone_tx, phone_rx) = TestCallback::channel::<String>();
 
             assert_eq!(
                 openuu_connect_smart(
@@ -6527,10 +6531,10 @@ mod tests {
                     ticket_c.as_ptr(),
                     0,
                     pin_c.as_ptr(),
+                    Some(test_ctrl_cb),
                     None,
                     None,
-                    None,
-                    std::ptr::null_mut(),
+                    phone_tx.as_ptr(),
                 ),
                 0
             );
@@ -6546,6 +6550,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert!(sent_ok, "phone must connect to host over iroh while sibling probe/client are active");
+            let first = phone_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let link: serde_json::Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(link["type"], "link_quality");
+            assert_eq!(link["peer_device_id"], host_id.device_id);
 
             let mut received = false;
             for _ in 0..8 {
@@ -7425,22 +7433,13 @@ mod tests {
                 0
             );
 
-            // Wait for initial LinkQuality with peer_os populated
-            let mut got_peer_os = false;
-            for _ in 0..25 {
-                if let Ok(raw) = c_ctrl_rx.recv_timeout(Duration::from_millis(120)) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if v["type"] == "link_quality"
-                            && v["peer_os"].as_str() == Some(std::env::consts::OS)
-                        {
-                            assert_eq!(v["physical_lan"], true);
-                            got_peer_os = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            assert!(got_peer_os, "client must receive host peer_os in link_quality");
+            // The phone needs the authenticated host ID before any privacy state.
+            let first = c_ctrl_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let link: serde_json::Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(link["type"], "link_quality");
+            assert_eq!(link["peer_os"], std::env::consts::OS);
+            assert_eq!(link["physical_lan"], true);
+            assert_eq!(link["peer_device_id"], (&*host_rt).snapshot_identity().device_id);
 
             // Send mobile_viewport, phased scroll, list_apps_req(include_installed=true), and app_action
             let kind_c = CString::new("phone").unwrap();

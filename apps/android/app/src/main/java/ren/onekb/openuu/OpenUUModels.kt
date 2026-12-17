@@ -778,7 +778,8 @@ sealed class ControlEvent {
         val rttMs: Int,
         val remoteAddr: String,
         val peerOs: String = "",
-        val physicalLan: Boolean = false
+        val physicalLan: Boolean = false,
+        val peerDeviceId: String = ""
     ) : ControlEvent()
     data class HostScreenPowerReq(
         val screenOff: Boolean
@@ -913,7 +914,8 @@ sealed class ControlEvent {
                         rttMs = obj.optInt("rtt_ms", 0),
                         remoteAddr = obj.optString("remote_addr", ""),
                         peerOs = obj.optString("peer_os", ""),
-                        physicalLan = obj.optBoolean("physical_lan", false)
+                        physicalLan = obj.optBoolean("physical_lan", false),
+                        peerDeviceId = obj.optString("peer_device_id", "")
                     )
                     "host_screen_power_req" -> HostScreenPowerReq(
                         screenOff = obj.optBoolean("screen_off", false)

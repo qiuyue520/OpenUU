@@ -50,7 +50,7 @@
                                    FontWeight="Bold"
                                    Foreground="{StaticResource TextPrimary}" />
                         <TextBlock x:Name="SidebarVersionText"
-                                   Text="v0.16.0"
+                                   Text="v0.17.0"
                                    FontSize="10"
                                    FontFamily="Consolas"
                                    Foreground="{StaticResource TextSecondary}"
@@ -1504,16 +1504,16 @@
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Border Width="144" Height="81" CornerRadius="8" Margin="0,0,14,0"
-                                            VerticalAlignment="Center" Background="#0C111C">
+                                            VerticalAlignment="Center" Background="Black">
                                         <Grid>
                                             <Border CornerRadius="8">
                                                 <Border.Background>
                                                     <ImageBrush x:Name="WallpaperPreview" Stretch="UniformToFill" />
                                                 </Border.Background>
                                             </Border>
-                                            <Border Background="#CC0C111C" Padding="9,4" CornerRadius="6"
-                                                    VerticalAlignment="Center" HorizontalAlignment="Center">
-                                                <TextBlock Text="OpenUU" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                            <Border Background="#CC0C0F14" Padding="5,1" CornerRadius="3" Margin="0,0,0,5"
+                                                    VerticalAlignment="Bottom" HorizontalAlignment="Center">
+                                                <TextBlock Text="{DynamicResource L_privacy_connected}" FontSize="9" Foreground="LightGray" />
                                             </Border>
                                         </Grid>
                                     </Border>

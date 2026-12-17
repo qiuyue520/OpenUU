@@ -135,7 +135,7 @@ public static class OpenUUServiceConstants
                 if (root.TryGetProperty("HoverCursor", out var hc) && (hc.ValueKind == JsonValueKind.True || hc.ValueKind == JsonValueKind.False))
                     cfg.HoverCursorSync = hc.GetBoolean();
                 if (root.TryGetProperty("PreventSleep", out var ps) && (ps.ValueKind == JsonValueKind.True || ps.ValueKind == JsonValueKind.False))
-                    cfg.PreventDisplaySleep = ps.GetBoolean();
+                    cfg.PreventSystemSleep = ps.GetBoolean();
                 if (root.TryGetProperty("AppLanguage", out var lang) && lang.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(lang.GetString()))
                     cfg.AppLanguage = lang.GetString()!.Trim();
 
@@ -177,7 +177,9 @@ public sealed class ServiceHostConfigModel
     public bool NotificationSyncEnabled { get; set; } = true;
     public bool SilentClickMode { get; set; } = true;
     public bool HoverCursorSync { get; set; } = true;
-    public bool PreventDisplaySleep { get; set; } = true;
+    // Keep the existing on-disk key when upgrading an installed host.
+    [JsonPropertyName("PreventDisplaySleep")]
+    public bool PreventSystemSleep { get; set; } = true;
     public string AppLanguage { get; set; } = "system";
     public WanConfigModel? WanConfig { get; set; }
 
@@ -266,7 +268,7 @@ public sealed class ServiceHostConfigPatch
     [JsonPropertyName("notification_sync")] public bool? NotificationSyncEnabled { get; set; }
     [JsonPropertyName("silent_click")] public bool? SilentClickMode { get; set; }
     [JsonPropertyName("hover_cursor")] public bool? HoverCursorSync { get; set; }
-    [JsonPropertyName("prevent_sleep")] public bool? PreventDisplaySleep { get; set; }
+    [JsonPropertyName("prevent_sleep")] public bool? PreventSystemSleep { get; set; }
     [JsonPropertyName("app_language")] public string? AppLanguage { get; set; }
     [JsonPropertyName("wan_config")] public WanConfigModel? WanConfig { get; set; }
 }
@@ -289,6 +291,7 @@ public sealed class ServiceHostStatusDto
     [JsonPropertyName("host_port")] public ushort HostPort { get; set; } = 39481;
     [JsonPropertyName("host_pin")] public string HostPin { get; set; } = "";
     [JsonPropertyName("auto_start_host")] public bool AutoStartHost { get; set; } = true;
+    [JsonPropertyName("prevent_sleep")] public bool? PreventSystemSleep { get; set; }
     [JsonPropertyName("allow_privacy_screen")] public bool? AllowPrivacyScreen { get; set; }
     [JsonPropertyName("privacy_screen_message")] public string? PrivacyScreenMessage { get; set; }
     [JsonPropertyName("device_code")] public string DeviceCode { get; set; } = "";

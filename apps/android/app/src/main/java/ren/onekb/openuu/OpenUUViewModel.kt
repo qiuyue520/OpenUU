@@ -24,7 +24,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -135,12 +134,22 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     private val _connectionPhase = MutableStateFlow<ConnectionPhase>(ConnectionPhase.Idle)
     val connectionPhase: StateFlow<ConnectionPhase> = _connectionPhase.asStateFlow()
 
-    private val _privacyScreen = MutableStateFlow<ControlEvent.HostScreenPowerState?>(null)
-    val privacyScreen: StateFlow<ControlEvent.HostScreenPowerState?> = _privacyScreen.asStateFlow()
-    private val _privacyPending = MutableStateFlow(false)
-    val privacyPending: StateFlow<Boolean> = _privacyPending.asStateFlow()
-    private var privacyTarget: Boolean? = null
-    private var privacyTimeout: Job? = null
+    private val privacyPrefs = appContext.getSharedPreferences("openuu_privacy_screens", Context.MODE_PRIVATE)
+    private val privacySession = PrivacyScreenSession(
+        scope = viewModelScope,
+        load = { id -> privacyPrefs.getBoolean(id, false) },
+        save = { id, enabled ->
+            if (enabled) privacyPrefs.edit().putBoolean(id, true).apply()
+            else privacyPrefs.edit().remove(id).apply()
+        },
+        send = { enabled ->
+            val handle = runtimeHandle
+            handle != 0L && _connectionPhase.value.isConnected && runCatching {
+                OpenUUNativeBridge.nativeSendHostScreenPowerReq(handle, enabled) == 0
+            }.getOrDefault(false)
+        }
+    )
+    internal val privacyState = privacySession.state
 
     private val _statusMessage = MutableStateFlow(L10n.t("vm.disconnected"))
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
@@ -917,30 +926,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         return session.mediaBytes.get() to false
     }
 
-    private fun finishPrivacyRequest(failed: Boolean = false) {
-        privacyTimeout?.cancel()
-        privacyTimeout = null
-        privacyTarget = null
-        if (failed) _privacyScreen.value = _privacyScreen.value?.copy(statusHint = "privacy.failed")
-        _privacyPending.value = false
-    }
-
     fun requestPrivacyScreen(enabled: Boolean) {
-        val state = _privacyScreen.value ?: return
-        val handle = runtimeHandle
-        if (handle == 0L || !_connectionPhase.value.isConnected || _privacyPending.value ||
-            !state.statusHint.startsWith("privacy.") || !state.supported || !state.allowedByHost
-        ) return
-        privacyTarget = enabled
-        _privacyPending.value = true
-        privacyTimeout = viewModelScope.launch {
-            delay(4_000L)
-            finishPrivacyRequest(failed = true)
-        }
-        val sent = runCatching {
-            OpenUUNativeBridge.nativeSendHostScreenPowerReq(handle, enabled) == 0
-        }.getOrDefault(false)
-        if (!sent) finishPrivacyRequest(failed = true)
+        if (_connectionPhase.value.isConnected) privacySession.request(enabled)
     }
 
     fun connectSmart(target: String, defaultPort: Int = OpenUUConstants.DEFAULT_PORT, pin: String = "") {
@@ -993,8 +980,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private fun resetConnectionTracking() {
         releaseHeldMouse()
-        finishPrivacyRequest()
-        _privacyScreen.value = null
+        privacySession.reset()
         traffic = null
         knownNormalWindowIds.clear()
         hadPriorTopology = false
@@ -2402,6 +2388,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         if (runtimeHandle == 0L) return
         val rc = OpenUUNativeBridge.nativeRemoveTrustedPeer(runtimeHandle, deviceId)
         if (rc == 0) {
+            privacyPrefs.edit().remove(deviceId).apply()
             refreshIdentityAndDeviceBook()
             appendLog(L10n.t("vm.log_trust_revoked", deviceId))
         }
@@ -2493,20 +2480,10 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         viewModelScope.launch(Dispatchers.Main.immediate) {
             when (evt) {
                 is ControlEvent.HostScreenPowerState -> {
-                    // Other host implementations use the same message for physical
-                    // monitor power. Never present those as Windows privacy mode.
-                    if (evt.statusHint.startsWith("privacy.") &&
-                        (_connectionPhase.value.isConnected || _connectionPhase.value.isConnecting)
-                    ) {
-                        _privacyScreen.value = evt
-                        val target = privacyTarget
-                        if (target != null) {
-                            val failed = !evt.supported || !evt.allowedByHost || evt.statusHint == "privacy.failed"
-                            if (failed || evt.screenOffActive == target) finishPrivacyRequest(failed)
-                        }
-                    }
+                    if (_connectionPhase.value.isConnected) privacySession.receive(evt)
                 }
                 is ControlEvent.LinkQuality -> {
+                    if (_connectionPhase.value.isConnected) privacySession.identify(evt.peerDeviceId)
                     val peerOs = evt.peerOs.trim().lowercase()
                     if (peerOs.isNotEmpty() && peerOs != _remotePeerOs.value) {
                         _remotePeerOs.value = peerOs
@@ -2720,6 +2697,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         .trim()
                         .ifEmpty { "Mac" }
                     if (traffic == null) traffic = SessionTraffic(uidTrafficBytes())
+                    // The native session announces its identity and capabilities after this status.
+                    privacySession.reset()
                     _connectionPhase.value = ConnectionPhase.Connected(hostName)
                     audioPlayer.setMuted(!_remoteAudioEnabled.value)
                     if (runtimeHandle != 0L) {

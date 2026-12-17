@@ -605,6 +605,7 @@ pub struct PeerSession {
     next_diag_probe_id: std::sync::atomic::AtomicU64,
     peer_os: String,
     peer_name: String,
+    peer_device_id: String,
 }
 
 impl PeerSession {
@@ -614,6 +615,12 @@ impl PeerSession {
 
     pub fn peer_name(&self) -> &str {
         &self.peer_name
+    }
+
+    /// Stable across link migrations. Peers without a verified channel identity
+    /// can still connect, but cannot select another device's saved preferences.
+    pub(crate) fn peer_device_id(&self) -> &str {
+        &self.peer_device_id
     }
 
     pub fn link_telemetry(&self) -> LinkTelemetry {
@@ -1483,6 +1490,7 @@ async fn complete_host_handshake(
         is_web_peer,
         hello.os.clone(),
         hello.device_name.clone(),
+        verified_peer_key.as_ref().map(|_| hello.device_id.clone()).unwrap_or_default(),
     );
     session.set_host_diag_snapshot(HostDiagSnapshot {
         host_name: host_identity.device_name.clone(),
@@ -1893,6 +1901,7 @@ async fn complete_client_handshake(
         false,
         ack.os.clone(),
         ack.device_name.clone(),
+        verified_host_pk.as_ref().map(|_| ack.device_id.clone()).unwrap_or_default(),
     );
     Ok((session, channels, ack, verified_host_pk))
 }
@@ -1904,6 +1913,7 @@ fn spawn_session_loops(
     is_web_host_peer: bool,
     peer_os: String,
     peer_name: String,
+    peer_device_id: String,
 ) -> (Arc<PeerSession>, IncomingChannels) {
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<pb::ControlEnvelope>(256);
     let (vid_out_tx, vid_out_rx) = mpsc::channel::<VideoFrame>(48);
@@ -2381,6 +2391,7 @@ fn spawn_session_loops(
         next_diag_probe_id: std::sync::atomic::AtomicU64::new(1),
         peer_os,
         peer_name,
+        peer_device_id,
     });
 
     (
@@ -3166,7 +3177,10 @@ mod tests {
             }
             other => panic!("expected WebRtcSignal::Answer, got {other:?}"),
         };
-        tokio::time::timeout(Duration::from_secs(2), browser_sock.peek_from(&mut [0; 64]))
+        // Winsock returns WSAEMSGSIZE even for peek_from if the ICE datagram
+        // exceeds the buffer. Use the same buffer as the browser receive loop.
+        let mut buf = vec![0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(2), browser_sock.peek_from(&mut buf))
             .await
             .expect("host must check an ICE candidate received before the offer")
             .unwrap();
@@ -3180,7 +3194,6 @@ mod tests {
         let mut sent_p2p_ctrl = false;
         let mut ctrl_open = false;
         let mut media_open = false;
-        let mut buf = vec![0u8; 2048];
 
         let p2p_frame = VideoFrame {
             codec: VideoCodec::H264,

@@ -420,7 +420,7 @@ public partial class MainWindow : Window
             MapCtrlToCmdCheck.IsChecked = _state.MapCtrlToMacCommand;
             SilentClickCheck.IsChecked = _state.SilentClickMode;
             HoverCursorCheck.IsChecked = _state.HoverCursorSync;
-            PreventSleepCheck.IsChecked = _state.PreventDisplaySleep;
+            PreventSleepCheck.IsChecked = _state.PreventSystemSleep;
             AllowPrivacyScreenCheck.IsChecked = _state.AllowPrivacyScreen;
             if (!PrivacyScreenMessageBox.IsKeyboardFocused && PrivacyScreenMessageBox.Text != _state.PrivacyScreenMessage)
                 PrivacyScreenMessageBox.Text = _state.PrivacyScreenMessage;
@@ -2300,7 +2300,7 @@ public partial class MainWindow : Window
         _state.MapCtrlToMacCommand = MapCtrlToCmdCheck.IsChecked == true;
         _state.SilentClickMode = SilentClickCheck.IsChecked == true;
         _state.HoverCursorSync = HoverCursorCheck.IsChecked == true;
-        _state.PreventDisplaySleep = PreventSleepCheck.IsChecked == true;
+        _state.PreventSystemSleep = PreventSleepCheck.IsChecked == true;
     }
 
     private void AllowPrivacyScreenCheck_Changed(object sender, RoutedEventArgs e)

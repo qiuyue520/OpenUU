@@ -4,6 +4,18 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。
 
+## [v0.17.0] - Unreleased / 尚未发布
+
+### English
+- The Windows host can stay reachable while Windows turns off an idle display. Existing sleep preferences carry over to the service.
+- Android remembers the confirmed privacy screen setting per verified computer. Requests made while locked wait for the normal desktop and can be cancelled. Disconnecting clears the pending request.
+- The privacy screen now defaults to black with a small session notice and exit instructions at the bottom. Custom pictures and messages remain available. Fixed detection of the local emergency shortcut when physical keys are blocked.
+
+### 简体中文
+- Windows 被控端可以保持电脑在线，显示器按系统设置自动息屏。后台服务沿用原有的防睡眠设置。
+- 安卓按已验证的电脑记住已确认的隐私屏保开关。锁屏时等待桌面解锁，等待期间可以取消，断线会清除本次请求。
+- 默认屏保改为纯黑，底部小字提示连接状态和退出快捷键。保留自定义壁纸和留言，修复拦截实体键盘时紧急退出组合键可能失效的问题。
+
 ## [v0.16.0] - 2026-12-14
 
 ### English

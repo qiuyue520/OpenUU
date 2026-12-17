@@ -278,8 +278,8 @@ fun RemoteWorkspaceView(
     var imeComposingPreview by remember { mutableStateOf("") }
     var showSessionSheet by remember { mutableStateOf(false) }
     var showQuickControls by remember(selectedWindowId, isLandscape) { mutableStateOf(false) }
-    val privacyScreen by viewModel.privacyScreen.collectAsState()
-    val privacyPending by viewModel.privacyPending.collectAsState()
+    val privacyState by viewModel.privacyState.collectAsState()
+    val privacyScreen = privacyState.host
     var showGestureGuide by remember { mutableStateOf(false) }
     var showLastWindowCloseSheet by remember { mutableStateOf(false) }
     var viewportLogicalSize by remember { mutableStateOf(Size(960f, 640f)) }
@@ -363,6 +363,18 @@ fun RemoteWorkspaceView(
         if (transientToast != null) {
             delay(1300L)
             transientToast = null
+        }
+    }
+    // Alert the user when a saved cover cannot be restored, even with Actions closed.
+    LaunchedEffect(privacyState, selectedWindowId != 0) {
+        if (selectedWindowId == 0 || showQuickControls || privacyState.pending) return@LaunchedEffect
+        if (!privacyState.remembered && !privacyState.unconfirmed &&
+            privacyScreen?.statusHint != "privacy.local" && privacyScreen?.statusHint != "privacy.failed"
+        ) return@LaunchedEffect
+        if (privacyScreen == null) delay(4_000L)
+        val key = privacyStatusKey(privacyScreen, false, privacyState.remembered, privacyState.unconfirmed)
+        if (key != null && (privacyState.unconfirmed || privacyScreen?.screenOffActive != true)) {
+            showGestureToast(L10n.t(key))
         }
     }
 
@@ -838,7 +850,9 @@ fun RemoteWorkspaceView(
                 sound = remoteAudioEnabled,
                 windows = remotePeerOs == "windows" || privacyScreen != null,
                 privacy = privacyScreen,
-                pending = privacyPending,
+                pending = privacyState.pending,
+                remembered = privacyState.remembered,
+                unconfirmed = privacyState.unconfirmed,
                 onSound = viewModel::toggleRemoteAudio,
                 onPrivacy = viewModel::requestPrivacyScreen,
                 onDisconnect = { showQuickControls = false; viewModel.disconnect() },

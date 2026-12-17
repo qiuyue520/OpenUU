@@ -26,6 +26,7 @@ internal sealed class PrivacyScreen
     private OpenUUBridge? _session;
     private bool _allowed;
     private bool _dismissed;
+    private bool _waitingForDesktop;
     private string _message = "";
     private IntPtr _hotkeyHwnd;
     private System.Drawing.Rectangle[] _bounds = [];
@@ -35,16 +36,7 @@ internal sealed class PrivacyScreen
     {
         _wallpaper = wallpaper;
         _inputGuard = inputGuard ?? new LocalInputGuard();
-        _monitor.Tick += (_, _) =>
-        {
-            if (!_bounds.SequenceEqual(Screen.AllScreens.Select(s => s.Bounds)))
-                Request(true);
-            else if (_wallpaperRevision != _wallpaper.Revision)
-            {
-                LoadWallpaper();
-                RefreshContent();
-            }
-        };
+        _monitor.Tick += (_, _) => RefreshDesktop();
     }
 
     private void LoadWallpaper()
@@ -84,29 +76,79 @@ internal sealed class PrivacyScreen
         CloseAll();
     }
 
-    internal bool IsActive => _covers.Count != 0;
+    internal bool IsActive => !_waitingForDesktop && _covers.Count != 0;
 
     private void Publish(bool failed = false)
     {
-        _session?.SendHostScreenPowerState(Supported, _allowed && !_dismissed, false, _covers.Count != 0,
+        _session?.SendHostScreenPowerState(Supported, _allowed && !_dismissed, false, IsActive,
             failed ? "privacy.failed" : _dismissed ? "privacy.local" :
-            _covers.Count > 0 ? "privacy.active" : "privacy.ready");
+            _waitingForDesktop ? "privacy.waiting" : IsActive ? "privacy.active" : "privacy.ready");
     }
 
     public void Request(bool enable)
     {
         if (_session == null) return;
-        CloseAll();
         if (!enable || !Supported || !_allowed || _dismissed)
         {
+            CloseAll();
             Publish();
             return;
         }
+        RefreshDesktop(acknowledge: true);
+    }
+
+    private void RefreshDesktop(bool acknowledge = false)
+    {
+        if (_session == null || !_allowed || _dismissed || (!acknowledge && !_monitor.IsEnabled))
+            return;
         try
         {
-            if (Win32Interop.GetInputDesktopState(out _) != 0)
-                throw new InvalidOperationException("Privacy covers require an unlocked desktop.");
-            _bounds = Screen.AllScreens.Select(screen => screen.Bounds).ToArray();
+            // Never attach to Winlogon. Keep an existing cover on Default through a
+            // lock or UAC prompt. A new request waits without installing input hooks.
+            int desktop = Win32Interop.GetInputDesktopState(out _);
+            if (desktop is 1 or 2)
+            {
+                if (!_waitingForDesktop)
+                {
+                    _waitingForDesktop = true;
+                    _monitor.Interval = TimeSpan.FromMilliseconds(200);
+                    _monitor.Start();
+                    acknowledge = true;
+                }
+                if (acknowledge) Publish();
+                return;
+            }
+            if (desktop != 0)
+            {
+                // A transient lookup failure during a desktop switch must not
+                // remove the cover or cancel an already accepted request.
+                if (_monitor.IsEnabled)
+                {
+                    if (acknowledge) Publish();
+                    return;
+                }
+                throw new InvalidOperationException("Could not determine the active desktop.");
+            }
+
+            if (_waitingForDesktop)
+            {
+                _waitingForDesktop = false;
+                _monitor.Interval = TimeSpan.FromSeconds(1);
+                acknowledge = true;
+            }
+            var displays = Screen.AllScreens.Select(screen => screen.Bounds).ToArray();
+            if (_covers.Count != 0 && _bounds.SequenceEqual(displays))
+            {
+                if (_wallpaperRevision != _wallpaper.Revision)
+                {
+                    LoadWallpaper();
+                    RefreshContent();
+                }
+                if (acknowledge) Publish();
+                return;
+            }
+            CloseAll();
+            _bounds = displays;
             if (_bounds.Length == 0) throw new InvalidOperationException("No display available.");
             LoadWallpaper();
             _inputGuard.Start(DismissLocally, OnInputGuardFailure);
@@ -150,37 +192,47 @@ internal sealed class PrivacyScreen
 
     private Wpf.Grid CreateContent()
     {
-        var grid = new Wpf.Grid();
-        if (_image != null)
-            grid.Background = new Media.ImageBrush(_image) { Stretch = Media.Stretch.UniformToFill };
-        var stack = new Wpf.StackPanel
+        var grid = new Wpf.Grid
         {
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            MaxWidth = 720,
-            Margin = new Thickness(32, 20, 32, 20)
+            Background = _image == null ? Media.Brushes.Black :
+                new Media.ImageBrush(_image) { Stretch = Media.Stretch.UniformToFill }
         };
-        void Label(string text, double size, Media.Brush brush)
+        // Leave the wallpaper unobstructed. Only the local user's own message
+        // belongs in the center. Keep the session notice and exit visible below.
+        var backing = _image == null ? null : new Media.SolidColorBrush(Media.Color.FromArgb(205, 12, 15, 20));
+        if (!string.IsNullOrWhiteSpace(_message))
         {
-            stack.Children.Add(new Wpf.TextBlock
+            grid.Children.Add(new Wpf.Border
             {
-                Text = text, FontSize = size, Foreground = brush,
-                TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 8, 0, 8)
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 560, Margin = new Thickness(18, 8, 18, 80),
+                CornerRadius = new CornerRadius(12), Background = backing, Padding = new Thickness(20, 12, 20, 12),
+                Child = new Wpf.TextBlock
+                {
+                    Text = _message, FontSize = 18, Foreground = Media.Brushes.Gainsboro,
+                    TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center
+                }
             });
         }
-        Label("OpenUU", 21, Media.Brushes.CornflowerBlue);
-        Label(L10n.T("privacy.connected"), 36, Media.Brushes.White);
-        if (!string.IsNullOrWhiteSpace(_message)) Label(_message, 22, Media.Brushes.Gainsboro);
-        Label(L10n.T("privacy.dismiss"), 15, Media.Brushes.LightSteelBlue);
+        var caption = new Wpf.TextBlock
+        {
+            TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
+            Foreground = new Media.SolidColorBrush(Media.Color.FromRgb(163, 174, 188)),
+            FontSize = 13, LineHeight = 21
+        };
+        caption.Inlines.Add(new System.Windows.Documents.Run("OpenUU  ·  " + L10n.T("privacy.connected"))
+        {
+            FontSize = 14, Foreground = Media.Brushes.LightGray
+        });
+        caption.Inlines.Add(new System.Windows.Documents.LineBreak());
+        caption.Inlines.Add(L10n.T("privacy.dismiss"));
         grid.Children.Add(new Wpf.Border
         {
             HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(16),
-            CornerRadius = new CornerRadius(20),
-            Background = _image == null ? null : new Media.SolidColorBrush(Media.Color.FromArgb(210, 12, 17, 28)),
-            Child = stack
+            VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(12, 0, 12, 24),
+            Padding = new Thickness(18, 8, 18, 8), CornerRadius = new CornerRadius(10),
+            Background = backing, Child = caption
         });
         return grid;
     }
@@ -194,7 +246,7 @@ internal sealed class PrivacyScreen
             WindowStartupLocation = WindowStartupLocation.Manual, Left = -32000, Top = -32000,
             Width = 1, Height = 1, Topmost = true, AllowsTransparency = true,
             ShowActivated = false, ShowInTaskbar = false, Focusable = false, IsHitTestVisible = false,
-            Background = new Media.SolidColorBrush(Media.Color.FromRgb(12, 17, 28)),
+            Background = Media.Brushes.Black,
             Content = CreateContent()
         };
     }
@@ -245,6 +297,8 @@ internal sealed class PrivacyScreen
         // Unhook first so a partially closed cover cannot leave physical input blocked.
         _inputGuard.Stop();
         _monitor.Stop();
+        _waitingForDesktop = false;
+        _monitor.Interval = TimeSpan.FromSeconds(1);
         if (_hotkeyHwnd != IntPtr.Zero)
         {
             UnregisterHotKey(_hotkeyHwnd, EmergencyKeyId);

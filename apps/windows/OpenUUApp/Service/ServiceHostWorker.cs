@@ -512,7 +512,7 @@ public sealed class ServiceHostWorker : IDisposable
             hasScreenPermission: true,
             hasInputPermission: true
         );
-        if (_cfg.PreventDisplaySleep)
+        if (_cfg.PreventSystemSleep)
             _sleepPreventer.SetEnabled(true);
         RefreshIdentitySnapshot();
         OpenUULogger.Shared.Info("SERVICE", $"Host started port={_cfg.HostPort} code={_cachedIdentity?.DeviceCode} system={_runningAsSystem}");
@@ -916,11 +916,11 @@ public sealed class ServiceHostWorker : IDisposable
             _cfg.HoverCursorSync = p.HoverCursorSync.Value;
             _inputInjector.HoverCursorSync = _cfg.HoverCursorSync;
         }
-        if (p.PreventDisplaySleep.HasValue)
+        if (p.PreventSystemSleep.HasValue)
         {
-            _cfg.PreventDisplaySleep = p.PreventDisplaySleep.Value;
+            _cfg.PreventSystemSleep = p.PreventSystemSleep.Value;
             if (_isHostRunning)
-                _sleepPreventer.SetEnabled(_cfg.PreventDisplaySleep);
+                _sleepPreventer.SetEnabled(_cfg.PreventSystemSleep);
         }
         if (!string.IsNullOrWhiteSpace(p.AppLanguage))
         {
@@ -973,6 +973,7 @@ public sealed class ServiceHostWorker : IDisposable
             HostPort = _cfg.HostPort,
             HostPin = _cfg.HostPin,
             AutoStartHost = _cfg.AutoStartHost,
+            PreventSystemSleep = _cfg.PreventSystemSleep,
             AllowPrivacyScreen = _cfg.AllowPrivacyScreen,
             PrivacyScreenMessage = _cfg.PrivacyScreenMessage,
             DeviceCode = snap.DeviceCode,

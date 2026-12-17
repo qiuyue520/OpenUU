@@ -3112,6 +3112,20 @@ mod tests {
         assert!(ack.accepted);
         let (host_sess, mut host_ch, _hello, _) = host_task.await.unwrap();
 
+        // Queue the first frame inside the 600 ms hold. Candidate discovery on
+        // a multi-adapter PC can itself take longer than that window.
+        let p2p_frame = VideoFrame {
+            codec: VideoCodec::H264,
+            flags: VIDEO_FLAG_KEYFRAME,
+            window_id: 501,
+            timestamp_us: 123_456,
+            width: 1280,
+            height: 720,
+            payload: Bytes::from(vec![0x55u8; 32 * 1024]),
+        };
+        host_sess.send_video_frame(&p2p_frame).await.unwrap();
+        tokio::task::yield_now().await;
+
         // Browser creates str0m WebRTC offer with "openuu-ctrl" + "openuu-media"
         let browser_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let browser_addr = browser_sock.local_addr().unwrap();
@@ -3195,20 +3209,9 @@ mod tests {
         let mut ctrl_open = false;
         let mut media_open = false;
 
-        let p2p_frame = VideoFrame {
-            codec: VideoCodec::H264,
-            flags: VIDEO_FLAG_KEYFRAME,
-            window_id: 501,
-            timestamp_us: 123_456,
-            width: 1280,
-            height: 720,
-            payload: Bytes::from(vec![0x55u8; 32 * 1024]),
-        };
-
         // Let the initial ICE grace period expire without pumping the browser.
         // Even a static window must receive a local recovery request, and a
         // P-frame from the discarded chain must not reach the fallback stream.
-        host_sess.send_video_frame(&p2p_frame).await.unwrap();
         let request = tokio::time::timeout(Duration::from_millis(1200), host_ch.control_rx.recv())
             .await
             .unwrap()

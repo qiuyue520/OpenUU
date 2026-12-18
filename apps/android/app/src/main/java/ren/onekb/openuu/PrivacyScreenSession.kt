@@ -10,6 +10,7 @@ import ren.onekb.openuu.ControlEvent.HostScreenPowerState
 
 internal data class PrivacyScreenState(
     val host: HostScreenPowerState? = null,
+    val identified: Boolean = false,
     val remembered: Boolean = false,
     val pending: Boolean = false,
     val unconfirmed: Boolean = false
@@ -29,7 +30,7 @@ internal class PrivacyScreenSession(
     private var restoreChecked = false
     private var target: Boolean? = null
     private var timeout: Job? = null
-    private var confirmedBeforeIdentity: Boolean? = null
+    private var choiceBeforeIdentity: Boolean? = null
 
     fun reset() {
         timeout?.cancel()
@@ -37,7 +38,7 @@ internal class PrivacyScreenSession(
         target = null
         deviceId = null
         restoreChecked = false
-        confirmedBeforeIdentity = null
+        choiceBeforeIdentity = null
         current.value = PrivacyScreenState()
     }
 
@@ -45,10 +46,19 @@ internal class PrivacyScreenSession(
         // Only the authenticated session ID is suitable. Names and IPs can be reused.
         if (id.isBlank() || deviceId != null) return
         deviceId = id
-        val remembered = confirmedBeforeIdentity?.also { save(id, it) } ?: load(id)
-        confirmedBeforeIdentity = null
-        current.value = current.value.copy(remembered = remembered)
+        val remembered = choiceBeforeIdentity?.also { save(id, it) } ?: load(id)
+        choiceBeforeIdentity = null
+        current.value = current.value.copy(identified = true, remembered = remembered)
         restoreIfReady()
+    }
+
+    // The user's choice survives a slow reply or immediate disconnect. Only
+    // host reports can mark this session as actually covered.
+    fun remember(enabled: Boolean) {
+        val id = deviceId ?: return
+        if (enabled == current.value.remembered) return
+        save(id, enabled)
+        current.value = current.value.copy(remembered = enabled)
     }
 
     fun receive(host: HostScreenPowerState) {
@@ -65,14 +75,6 @@ internal class PrivacyScreenSession(
                 host.screenOffActive || host.statusHint == "privacy.waiting"
             } else {
                 !host.screenOffActive && host.statusHint == "privacy.ready"
-            }
-            if (accepted) {
-                val id = deviceId
-                if (id == null) confirmedBeforeIdentity = requested
-                else if (next.remembered != requested) {
-                    save(id, requested)
-                    next = next.copy(remembered = requested)
-                }
             }
             if (accepted || rejected) {
                 timeout?.cancel()
@@ -102,6 +104,7 @@ internal class PrivacyScreenSession(
             enabled == (host.screenOffActive || host.statusHint == "privacy.waiting")
         ) return
         restoreChecked = true
+        if (deviceId == null) choiceBeforeIdentity = enabled else remember(enabled)
         target = enabled
         current.value = current.value.copy(pending = true, unconfirmed = false)
         if (!send(enabled)) {

@@ -150,6 +150,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         }
     )
     internal val privacyState = privacySession.state
+    private val desktopStartup = DesktopStartup(viewModelScope, privacyState)
+    internal val openingDesktop = desktopStartup.loading
 
     private val _statusMessage = MutableStateFlow(L10n.t("vm.disconnected"))
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
@@ -930,10 +932,14 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         if (_connectionPhase.value.isConnected) privacySession.request(enabled)
     }
 
+    fun rememberPrivacyScreen(enabled: Boolean) {
+        if (_connectionPhase.value.isConnected) privacySession.remember(enabled)
+    }
+
     fun connectSmart(target: String, defaultPort: Int = OpenUUConstants.DEFAULT_PORT, pin: String = "") {
         val cleanTarget = DeviceBookRepository.sanitizeTargetForUse(target)
         if (cleanTarget.isEmpty() || runtimeHandle == 0L) return
-        resetConnectionTracking()
+        if (activeWindowIdAtomic != 0) resetSessionState() else resetConnectionTracking()
         val msg = L10n.t("vm.connecting_to", cleanTarget)
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
         _statusMessage.value = msg
@@ -949,7 +955,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     fun connectDirect(hostIp: String, port: Int, pin: String) {
         val cleanIp = hostIp.trim()
         if (cleanIp.isEmpty() || runtimeHandle == 0L) return
-        resetConnectionTracking()
+        if (activeWindowIdAtomic != 0) resetSessionState() else resetConnectionTracking()
         val msg = L10n.t("vm.connecting_to", "$cleanIp:$port")
         _connectionPhase.value = ConnectionPhase.Connecting(msg)
         _statusMessage.value = msg
@@ -980,6 +986,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     private fun resetConnectionTracking() {
         releaseHeldMouse()
+        desktopStartup.cancel()
         privacySession.reset()
         traffic = null
         knownNormalWindowIds.clear()
@@ -1242,6 +1249,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun selectRemoteWindow(windowId: Int) {
+        desktopStartup.cancel()
         userPausedAtLauncher = false
         if (windowId != 0) {
             pendingFullDesktopSelect = false
@@ -1274,7 +1282,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
 
     fun enterRemoteWorkspace() {
         _selectedTab.value = MainTab.REMOTE
-        if (_autoOpenFullDesktop.value && _selectedWindowId.value == 0) {
+        if (openingDesktop.value) return
+        if (_autoOpenFullDesktop.value && !isRemoteAndroidHost() && _selectedWindowId.value == 0) {
             openFullDesktop()
             return
         }
@@ -1331,6 +1340,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun enterAppLauncherPage() {
+        desktopStartup.cancel()
         val prev = activeWindowIdAtomic
         if (prev != 0 && _normalWindows.value.any { it.windowId == prev }) {
             windowHistory.remove(prev)
@@ -1816,9 +1826,9 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     fun setAutoOpenFullDesktop(enabled: Boolean) {
         _autoOpenFullDesktop.value = enabled
         audioPrefs.edit().putBoolean("auto_open_full_desktop", enabled).apply()
+        if (!enabled) desktopStartup.cancel()
         if (enabled && _connectionPhase.value.isConnected && _selectedWindowId.value == 0 &&
-            !isRemoteAndroidHost() &&
-            _remoteWindows.value.any { it.windowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID }
+            !isRemoteAndroidHost() && !openingDesktop.value
         ) {
             userPausedAtLauncher = false
             openFullDesktop()
@@ -2502,6 +2512,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                     }
                     _linkMode.value = evt.linkMode
                     _linkRttMs.value = evt.rttMs
+                    if (_connectionPhase.value.isConnected) desktopStartup.identify(peerOs)
                     refreshLocalizedLinkBadge()
                     if (_streamQualityPreset.value == StreamQualityPreset.AUTO) {
                         syncStreamQualityToHost(force = false)
@@ -2528,6 +2539,12 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         "window_topology ids=${items.joinToString(",") { it.windowId.toString() }}"
                     )
                     val normals = items.filter { it.kind != 2 }
+                    if (openingDesktop.value && normals.none { it.windowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID }) {
+                        // A connection can start with empty topology or previously shared windows.
+                        // Don't let either one steal selection from the requested desktop.
+                        _normalWindows.value = normals
+                        return@launch
+                    }
                     val newlyOpened = normals.filter { it.windowId !in knownNormalWindowIds }
                     val hadPrior = hadPriorTopology && knownNormalWindowIds.isNotEmpty()
                     knownNormalWindowIds.clear()
@@ -2647,10 +2664,14 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         var active = activeWindowIdAtomic
         val isPopover = popoverDecoders.containsKey(windowId) ||
             _remoteWindows.value.any { it.windowId == windowId && it.kind == 2 }
-        if (active == 0 && windowId != 0 && !isPopover && !userPausedAtLauncher) {
+        if (active == 0 && windowId != 0 && !isPopover && !userPausedAtLauncher &&
+            (!openingDesktop.value || windowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID)
+        ) {
             active = windowId
             activeWindowIdAtomic = windowId
             viewModelScope.launch(Dispatchers.Main.immediate) {
+                if (activeWindowIdAtomic != windowId || userPausedAtLauncher) return@launch
+                desktopStartup.cancel()
                 _selectedWindowId.value = windowId
                 _showAppLauncher.value = false
                 recomputeWindowBuckets(_remoteWindows.value, windowId)
@@ -2696,9 +2717,15 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
                         .substringBefore(" (")
                         .trim()
                         .ifEmpty { "Mac" }
+                    if (_connectionPhase.value.isConnected) resetSessionState()
                     if (traffic == null) traffic = SessionTraffic(uidTrafficBytes())
                     // The native session announces its identity and capabilities after this status.
                     privacySession.reset()
+                    desktopStartup.connected(_autoOpenFullDesktop.value && e2eConfig == null) {
+                        if (_connectionPhase.value.isConnected && !userPausedAtLauncher &&
+                            _selectedWindowId.value == 0 && !isRemoteAndroidHost()
+                        ) openFullDesktop()
+                    }
                     _connectionPhase.value = ConnectionPhase.Connected(hostName)
                     audioPlayer.setMuted(!_remoteAudioEnabled.value)
                     if (runtimeHandle != 0L) {

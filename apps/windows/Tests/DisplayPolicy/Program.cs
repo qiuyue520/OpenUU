@@ -51,10 +51,25 @@ internal static class Program
         Console.WriteLine("PASS power request 0x80000001, release, legacy settings and service status");
     }
 
+    private static void DesktopPointer()
+    {
+        var pixel = typeof(host::OpenUU.Host.InputInjector)
+            .GetMethod("PrimaryScreenPixel", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<float, double, int, int>>();
+        Check(pixel(-1f, 1, 1920) == 0, "Negative coordinate crossed the left edge");
+        Check(pixel(768f, 1.25, 1920) == 960, "Incorrect scaling at 125% DPI");
+        Check(pixel(1536f, 1.25, 1920) == 1919, "Right edge escaped the primary display");
+        Check(pixel(719.9f, 1.5, 1080) == 1079, "Rounding crossed the bottom edge");
+        Check(pixel(2048f, 2, 3840) == 3839, "Out-of-range input was not clamped");
+        Check(pixel(50f, 1, 0) == 0, "Display switch reported an invalid size");
+        Console.WriteLine("PASS primary desktop pointer edges and DPI conversion");
+    }
+
     [STAThread]
     public static void Main()
     {
         Power();
+        DesktopPointer();
         var guard = new LocalInputGuard();
         var cover = new PrivacyScreen(new PrivacyWallpaper(AppContext.BaseDirectory), guard);
         var client = new OpenUUBridge();

@@ -2,6 +2,7 @@ package ren.onekb.openuu
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -10,6 +11,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -87,7 +90,6 @@ internal fun privacyStatusKey(
     privacy?.screenOffActive == true -> if (remembered) "rail.privacy.remembered" else "rail.privacy.active"
     privacy?.supported != true -> "rail.privacy.unsupported"
     !privacy.allowedByHost -> "rail.privacy.off"
-    remembered -> "rail.privacy.failed"
     else -> null
 }
 
@@ -105,6 +107,8 @@ internal fun SessionQuickControls(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     remembered: Boolean = false,
+    canRemember: Boolean = false,
+    onRemember: (Boolean) -> Unit = {},
     unconfirmed: Boolean = false
 ) {
     var usage by remember { mutableStateOf(traffic()) }
@@ -161,6 +165,17 @@ internal fun SessionQuickControls(
                     if (windows) {
                         Tile(if (waiting) Icons.Rounded.Schedule else Icons.Rounded.VisibilityOff,
                             tr("rail.privacy"), requested, !pending && enabled) { onPrivacy(!requested) }
+                    }
+                }
+                if (windows && canRemember && (enabled || remembered)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                        .toggleable(remembered, role = Role.Checkbox, onValueChange = onRemember),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = remembered, onCheckedChange = null,
+                            colors = CheckboxDefaults.colors(checkedColor = ActionBlue,
+                                uncheckedColor = Color.LightGray, checkmarkColor = Color.White))
+                        Spacer(Modifier.width(9.dp))
+                        Text(tr("rail.privacy.auto"), color = Color.White, fontSize = 13.sp, lineHeight = 17.sp)
                     }
                 }
                 if (windows && status != null) {

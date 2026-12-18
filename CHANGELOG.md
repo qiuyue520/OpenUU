@@ -4,6 +4,18 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。
 
+## [v0.17.1] - Unreleased / 尚未发布
+
+### English
+- Android now requests the full desktop on connection even when the computer has not sent its window list. A timeout restores manual selection if the desktop is unavailable.
+- Android saves the privacy preference per verified computer immediately. A separate checkbox controls automatic requests on reconnect. The current session still shows the host's actual response.
+- Dragging the grip, lower pad or either held button moves the enlarged mouse and its arrow together. Direct taps work alongside it. Fixed targeting at the desktop edges and on scaled Windows displays.
+
+### 简体中文
+- 安卓连接电脑后会主动请求整台桌面，无需等待电脑先发送窗口列表。桌面长时间无响应时可恢复手动选择。
+- 安卓会立即按已验证的电脑保存隐私屏保偏好。新增独立复选框控制重连时是否自动请求开启，本次是否生效仍以电脑回执为准。
+- 拖动把手、下半部或按住左右键拖动时，大鼠标与左上角箭头同步移动。保留直接触屏点击，修正桌面边缘和 Windows 缩放显示器上的点击位置。
+
 ## [v0.17.0] - Unreleased / 尚未发布
 
 ### English

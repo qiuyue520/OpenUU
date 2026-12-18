@@ -246,6 +246,7 @@ fun RemoteWorkspaceView(
     val proactiveTabRevealTick by viewModel.proactiveTabRevealTick.collectAsState()
     val pinLandscapeTabBar by viewModel.pinLandscapeTabBar.collectAsState()
     val showAppLauncher by viewModel.showAppLauncher.collectAsState()
+    val openingDesktop by viewModel.openingDesktop.collectAsState()
     val showDebugHud by viewModel.showDebugHud.collectAsState()
     val remoteAudioEnabled by viewModel.remoteAudioEnabled.collectAsState()
     val muteHostAudio by viewModel.muteHostAudio.collectAsState()
@@ -565,7 +566,11 @@ fun RemoteWorkspaceView(
                     )
                 }
 
-                if (selectedWindowId == 0) {
+                if (openingDesktop && selectedWindowId == 0) {
+                    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                        Text(tr("ws.opening_desktop"), color = WsTextPrimary)
+                    }
+                } else if (selectedWindowId == 0) {
                     RemoteAppLauncherGrid(
                         apps = remoteApps,
                         appIcons = appIcons,
@@ -852,6 +857,8 @@ fun RemoteWorkspaceView(
                 privacy = privacyScreen,
                 pending = privacyState.pending,
                 remembered = privacyState.remembered,
+                canRemember = privacyState.identified,
+                onRemember = viewModel::rememberPrivacyScreen,
                 unconfirmed = privacyState.unconfirmed,
                 onSound = viewModel::toggleRemoteAudio,
                 onPrivacy = viewModel::requestPrivacyScreen,
@@ -3230,6 +3237,14 @@ private fun RemoteVideoCanvas(
             1f
         }
         val effectiveScale = zoom * fillBaseScale
+        var mouseExpanded by remember { mutableStateOf(false) }
+        var mousePan by remember { mutableStateOf(Offset.Zero) }
+        var padHeld by remember { mutableStateOf(false) }
+        val canvasTouch = if (mouseExpanded) TouchMode.DIRECT_TOUCH else touchMode
+        val videoBounds = Rect(
+            baseRect.center + (baseRect.topLeft - baseRect.center) * effectiveScale + pan,
+            Size(fittedW * effectiveScale, fittedH * effectiveScale)
+        )
 
         val (parentW, parentH) = viewModel.currentLogicalSize()
         val safeParentW = parentW.coerceAtLeast(1f)
@@ -3288,8 +3303,8 @@ private fun RemoteVideoCanvas(
             val eff = currentZoom * currentFillScale
             val cx = rect.center.x
             val cy = rect.center.y
-            val ux = (pt.x - cx - currentPan.x) / eff + cx
-            val uy = (pt.y - cy - currentPan.y) / eff + cy
+            val ux = (pt.x - cx - currentPan.x - mousePan.x) / eff + cx
+            val uy = (pt.y - cy - currentPan.y - mousePan.y) / eff + cy
             val rawNx = (ux - rect.left) / rect.width.coerceAtLeast(1f)
             val rawNy = (uy - rect.top) / rect.height.coerceAtLeast(1f)
             return if (currentPlacedPopovers.isNotEmpty()) {
@@ -3299,7 +3314,8 @@ private fun RemoteVideoCanvas(
             }
         }
 
-        fun dispatchMouseEvent(n: Offset, eventType: Int, button: Int, clickCount: Int) {
+        fun dispatchMouseEvent(n: Offset, eventType: Int, button: Int, clickCount: Int, fromPad: Boolean = false) {
+            if (!fromPad && padHeld) return
             if (eventType == MOUSE_MOVE || eventType == MOUSE_DOWN) {
                 val hit = currentPlacedPopovers.asReversed().firstOrNull { p ->
                     n.x >= p.normLeft && n.x <= p.normRight && n.y >= p.normTop && n.y <= p.normBottom
@@ -3455,8 +3471,8 @@ private fun RemoteVideoCanvas(
                 .graphicsLayer {
                     scaleX = effectiveScale
                     scaleY = effectiveScale
-                    translationX = pan.x
-                    translationY = pan.y
+                    translationX = pan.x + mousePan.x
+                    translationY = pan.y + mousePan.y
                 }
         ) {
             AndroidView(
@@ -3684,9 +3700,9 @@ private fun RemoteVideoCanvas(
                         }
                     }
                 }
-                .pointerInput(touchMode, activeWindowId) {
+                .pointerInput(canvasTouch, activeWindowId) {
                     detectRemoteWorkspaceGestures(
-                        touchMode = touchMode,
+                        touchMode = canvasTouch,
                         haptic = haptic,
                         getBaseRect = { currentBaseRect },
                         getZoom = { currentZoom },
@@ -3734,7 +3750,7 @@ private fun RemoteVideoCanvas(
         )
 
         // Direct-Touch / Snug-Touch Drag & Long-Press Ring
-        if (touchMode != TouchMode.TRACKPAD && gestureVisual.directTouchRingPos != null) {
+        if (canvasTouch != TouchMode.TRACKPAD && gestureVisual.directTouchRingPos != null) {
             val ringPos = gestureVisual.directTouchRingPos!!
             val ringColor = if (gestureVisual.isDragging) WsOnline else WsWarn
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -3745,8 +3761,7 @@ private fun RemoteVideoCanvas(
             }
         }
 
-        var mouseExpanded by remember { mutableStateOf(false) }
-        if (touchMode == TouchMode.TRACKPAD || (mousePadVisible && mouseExpanded)) {
+        if (canvasTouch == TouchMode.TRACKPAD) {
             MacCursorOverlay(
                 cursorPos = cursorPos,
                 cursorKind = cursorKind,
@@ -3825,28 +3840,27 @@ private fun RemoteVideoCanvas(
             }
         }
 
-        if (mousePadVisible) {
-            RemoteMousePad(
-                activeWindowId = activeWindowId,
-                cursorPos = cursorPos,
-                onCursorMoved = { next ->
-                    viewModel.updateCursorPos(next)
-                    autoPanForTrackpadCursor(next)
-                },
-                onMouse = { n, event, button, count ->
-                    if (viewModel.selectedWindowId.value == activeWindowId) {
-                        dispatchMouseEvent(n, event, button, count)
-                    }
-                },
-                onScroll = { n, dx, dy, phase, momentum ->
-                    if (viewModel.selectedWindowId.value == activeWindowId) {
-                        dispatchScrollEvent(n, dx, dy, phase, momentum)
-                    }
-                },
-                onExpandedChange = { mouseExpanded = it },
-                modifier = Modifier.matchParentSize()
-            )
-        }
+        RemoteMousePad(
+            activeWindowId = activeWindowId,
+            visible = mousePadVisible,
+            videoBounds = videoBounds,
+            onEdgePan = { mousePan = it },
+            onCursorMoved = viewModel::updateCursorPos,
+            onMouse = { n, event, button, count ->
+                if (event == MOUSE_UP) padHeld = false
+                if (viewModel.selectedWindowId.value == activeWindowId) {
+                    if (event == MOUSE_DOWN) padHeld = true
+                    dispatchMouseEvent(n, event, button, count, fromPad = true)
+                }
+            },
+            onScroll = { n, dx, dy, phase, momentum ->
+                if (viewModel.selectedWindowId.value == activeWindowId) {
+                    dispatchScrollEvent(n, dx, dy, phase, momentum)
+                }
+            },
+            onExpandedChange = { mouseExpanded = it },
+            modifier = Modifier.matchParentSize()
+        )
 
         if (showDebugHud) {
             DebugTelemetryHud(

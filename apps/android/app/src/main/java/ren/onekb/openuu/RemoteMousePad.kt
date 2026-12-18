@@ -14,11 +14,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DragIndicator
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -64,28 +65,35 @@ internal class MousePadInput(
     private val onScroll: (Offset, Float, Float, Int, Int) -> Unit
 ) {
     private var cursor = initialCursor
-    private var lastExternal = initialCursor
+    private var lastClickPosition = Offset.Unspecified
     private var lastClickTime = 0L
     private var lastClickButton = -1
     private var heldClickCount = 1
-    private var awaitingExternal = false
+    private var dragged = false
     var held by mutableStateOf<Int?>(null)
         private set
     private var scrollAnchor: Offset? = null
 
-    fun sync(position: Offset) {
-        // Preserve deltas between recompositions while following external cursor updates.
-        if (lastExternal != position || !awaitingExternal) cursor = position
-        if (lastExternal != position) awaitingExternal = false
-        lastExternal = position
+    // The visible tip is authoritative. A direct touch elsewhere must not
+    // redirect the next virtual click, drag or wheel event.
+    fun aim(next: Offset, force: Boolean = false) {
+        if (!force && cursor == next) return
+        cursor = next
+        onCursorMoved(cursor)
+        val button = held
+        if (button == null) onMouse(cursor, MOVE, 0, 0)
+        else {
+            dragged = true
+            onMouse(cursor, DRAG, button, heldClickCount)
+        }
     }
 
     private fun clickCount(button: Int, now: Long): Int =
-        if (button == lastClickButton && now - lastClickTime in 0..420L) 2 else 1
-
+        if (button == lastClickButton && cursor == lastClickPosition && now - lastClickTime in 0..420L) 2 else 1
     fun press(button: Int, now: Long = System.currentTimeMillis()): Boolean {
         if (held != null) return false
         held = button
+        dragged = false
         heldClickCount = clickCount(button, now)
         onMouse(cursor, MOVE, button, 0)
         onMouse(cursor, DOWN, button, heldClickCount)
@@ -93,34 +101,18 @@ internal class MousePadInput(
     }
 
     fun click(button: Int, now: Long = System.currentTimeMillis()): Boolean {
-        if (held != null) return false
-        val count = clickCount(button, now)
-        onMouse(cursor, MOVE, button, 0)
-        onMouse(cursor, DOWN, button, count)
-        onMouse(cursor, UP, button, count)
-        lastClickButton = button
-        lastClickTime = now
+        if (!press(button, now)) return false
+        release(now)
         return true
-    }
-
-    fun move(delta: Offset, viewport: IntSize) {
-        if (viewport.width <= 0 || viewport.height <= 0) return
-        cursor = Offset(
-            (cursor.x + delta.x * 1.35f / viewport.width).coerceIn(0f, 1f),
-            (cursor.y + delta.y * 1.35f / viewport.height).coerceIn(0f, 1f)
-        )
-        awaitingExternal = true
-        onCursorMoved(cursor)
-        val button = held
-        if (button == null) onMouse(cursor, MOVE, 0, 0)
-        else onMouse(cursor, DRAG, button, heldClickCount)
     }
 
     fun release(now: Long = System.currentTimeMillis()) {
         val button = held ?: return
         held = null
         onMouse(cursor, UP, button, heldClickCount)
-        lastClickButton = button
+        lastClickButton = if (dragged) -1 else button
+        lastClickPosition = cursor
+        dragged = false
         lastClickTime = now
         heldClickCount = 1
     }
@@ -143,24 +135,65 @@ internal class MousePadInput(
 internal fun mousePadAnchor(fraction: Float, delta: Float, travel: Float): Float =
     if (travel > 0f) (fraction + delta / travel).coerceIn(0f, 1f) else fraction
 
+/** Video bounds include fit, zoom and user pan. Blank bars are never clickable targets. */
+internal data class MousePadGeometry(val video: Rect, val viewport: IntSize, val bodyPx: Float) {
+    private val left = maxOf(video.left, 0f)
+    private val top = maxOf(video.top, 0f)
+    val width = (minOf(video.right, viewport.width.toFloat()) - left).coerceAtLeast(1f)
+    val height = (minOf(video.bottom, viewport.height.toFloat()) - top).coerceAtLeast(1f)
+    val gap = IntOffset((bodyPx * .12f).roundToInt(), (bodyPx * .18f).roundToInt())
+    private val maxX = (viewport.width - gap.x - bodyPx * 1.32f).coerceAtLeast(0f)
+    private val maxY = (viewport.height - gap.y - bodyPx * 1.1f).coerceAtLeast(0f)
+
+    fun place(x: Float, y: Float): MousePadPlacement {
+        val raw = Offset(left + width * x, top + height * y)
+        val tip = IntOffset(minOf(raw.x, maxX).roundToInt(), minOf(raw.y, maxY).roundToInt())
+        // Slide the video under the tip near the bottom and right edges. Both
+        // buttons stay on screen while the tip can reach the final desktop pixel.
+        val edge = Offset(minOf(0f, maxX - raw.x), minOf(0f, maxY - raw.y))
+        val normalized = Offset(
+            ((raw.x - video.left) / video.width.coerceAtLeast(1f)).coerceIn(0f, 1f),
+            ((raw.y - video.top) / video.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        )
+        return MousePadPlacement(tip, normalized, edge)
+    }
+
+    fun initialAnchor(ball: Offset) = Offset(
+        ((minOf(ball.x - bodyPx * .5f - gap.x, maxX - bodyPx * .15f) - left) / width).coerceIn(0f, 1f),
+        ((minOf(ball.y - bodyPx * .55f - gap.y, maxY - bodyPx * .15f) - top) / height).coerceIn(0f, 1f)
+    )
+}
+
+internal data class MousePadPlacement(val tip: IntOffset, val normalized: Offset, val edgePan: Offset)
+
 @Composable
 internal fun RemoteMousePad(
     activeWindowId: Int,
-    cursorPos: Offset,
+    videoBounds: Rect,
     onCursorMoved: (Offset) -> Unit,
     onMouse: (Offset, Int, Int, Int) -> Unit,
     onScroll: (Offset, Float, Float, Int, Int) -> Unit,
     onExpandedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    visible: Boolean = true,
+    onEdgePan: (Offset) -> Unit = {}
 ) {
-    if (activeWindowId == 0) return
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var tipX by rememberSaveable { mutableFloatStateOf(.5f) }
+    var tipY by rememberSaveable { mutableFloatStateOf(.5f) }
     var anchorX by rememberSaveable { mutableFloatStateOf(1f) }
     var anchorY by rememberSaveable { mutableFloatStateOf(0.53f) }
     val notifyExpanded by rememberUpdatedState(onExpandedChange)
-    DisposableEffect(expanded) {
+    val updateEdge by rememberUpdatedState(onEdgePan)
+    if (!visible || activeWindowId == 0) return
+    DisposableEffect(expanded, activeWindowId) {
         notifyExpanded(expanded)
-        onDispose { if (expanded) notifyExpanded(false) }
+        onDispose {
+            if (expanded) {
+                notifyExpanded(false)
+                updateEdge(Offset.Zero)
+            }
+        }
     }
 
     // Only the actual controls have pointer handlers. Empty space passes through to the video.
@@ -168,13 +201,14 @@ internal fun RemoteMousePad(
         val density = LocalDensity.current
         val viewport = IntSize(constraints.maxWidth, constraints.maxHeight)
         val inset = minOf(18.dp, maxWidth / 4, maxHeight / 4)
-        val body = minOf(120.dp, (maxWidth - inset * 2) / 1.32f, (maxHeight - inset * 2) / 1.1f)
+        val body = minOf(120.dp, (maxWidth - inset * 2) / 1.44f, (maxHeight - inset * 2) / 1.28f)
+        val geometry = MousePadGeometry(videoBounds, viewport, with(density) { body.toPx() })
         val ball = minOf(48.dp, maxWidth - inset * 2, maxHeight - inset * 2)
         val width = if (expanded) body * 1.32f else ball
         val height = if (expanded) body * 1.1f else ball
         val travelX = with(density) { (maxWidth - width - inset * 2).toPx().coerceAtLeast(0f) }
         val travelY = with(density) { (maxHeight - height - inset * 2).toPx().coerceAtLeast(0f) }
-        val shift: (Offset) -> Unit = { delta ->
+        val shiftBall: (Offset) -> Unit = { delta ->
             anchorX = mousePadAnchor(anchorX, delta.x, travelX)
             anchorY = mousePadAnchor(anchorY, delta.y, travelY)
         }
@@ -192,7 +226,13 @@ internal fun RemoteMousePad(
                     drawRoundRect(Color(0xFF55585C), Offset(d * .47f, d * .28f),
                         Size(d * .06f, d * .13f), CornerRadius(d * .03f))
                 }
-                MouseArea("mouse.expand", Modifier.matchParentSize(), shift, { expanded = true })
+                MouseArea("mouse.expand", Modifier.matchParentSize(), shiftBall, {
+                    val base = with(density) { (inset + ball / 2).toPx() }
+                    val start = geometry.initialAnchor(Offset(base + travelX * anchorX, base + travelY * anchorY))
+                    tipX = start.x
+                    tipY = start.y
+                    expanded = true
+                })
             }
             return@BoxWithConstraints
         }
@@ -202,12 +242,15 @@ internal fun RemoteMousePad(
             val move by rememberUpdatedState(onCursorMoved)
             val mouse by rememberUpdatedState(onMouse)
             val scroll by rememberUpdatedState(onScroll)
+            fun placement() = geometry.place(tipX, tipY)
             val input = remember {
-                MousePadInput(cursorPos, { move(it) }, { n, e, b, c -> mouse(n, e, b, c) },
+                MousePadInput(placement().normalized, { move(it) }, { n, e, b, c -> mouse(n, e, b, c) },
                     { n, x, y, p, m -> scroll(n, x, y, p, m) })
             }
-            SideEffect {
-                input.sync(cursorPos)
+            LaunchedEffect(geometry) {
+                val p = placement()
+                updateEdge(p.edgePan)
+                input.aim(p.normalized, force = true)
             }
             DisposableEffect(input) {
                 onDispose {
@@ -215,13 +258,19 @@ internal fun RemoteMousePad(
                     input.finishScroll()
                 }
             }
-            val movePointer: (Offset) -> Unit = { input.move(it, viewport) }
-            Box(position.size(width, height)) {
+            val shift: (Offset) -> Unit = { delta ->
+                tipX = mousePadAnchor(tipX, delta.x, geometry.width)
+                tipY = mousePadAnchor(tipY, delta.y, geometry.height)
+                val p = placement()
+                updateEdge(p.edgePan)
+                input.aim(p.normalized)
+            }
+            val moveLabel = tr("mouse.move")
+            Box(Modifier.absoluteOffset { placement().tip + geometry.gap }.size(width, height)) {
                 val shape = RoundedCornerShape(body * .37f, body * .37f, body * .28f, body * .28f)
-                MouseArea("mouse.move", Modifier.size(body, height).clip(shape)
-                    .background(Color(0xF7DFEBFF)).border(body * .018f, Color(0xFF8B939B), shape), shift)
                 Box(Modifier.size(body, height).clip(shape).background(Color(0xF7DFEBFF))
-                    .border(body * .018f, Color(0xFF8B939B), shape)) {
+                    .border(body * .018f, Color(0xFF8B939B), shape)
+                    .semantics { contentDescription = moveLabel }) {
                     for (button in 0..1) {
                         val label = if (button == 0) "mouse.left" else "mouse.right"
                         MouseArea(
@@ -229,12 +278,12 @@ internal fun RemoteMousePad(
                             Modifier.absoluteOffset(x = body * .5f * button)
                                 .size(body * .5f, body * .635f)
                                 .background(if (input.held == button) Color(0xFFABCFFB) else Color.Transparent),
-                            movePointer,
+                            shift,
                             onStart = { input.press(button) }, onFinish = input::release
                         )
                     }
                     MouseArea("mouse.trackpad", Modifier.absoluteOffset(y = body * .635f)
-                        .size(body, body * .465f), movePointer,
+                        .size(body, body * .465f), shift,
                         onTap = { input.click(0) })
                     MousePanelLines(Modifier.matchParentSize())
                     MouseArea("mouse.wheel", Modifier.absoluteOffset(body * .37f, body * .1f)
@@ -245,10 +294,7 @@ internal fun RemoteMousePad(
                     MouseArea("mouse.grip", Modifier.absoluteOffset(body * .37f, body * .505f)
                         .size(body * .26f), shift)
                 }
-                Icon(Icons.Rounded.DragIndicator, contentDescription = null,
-                    Modifier.absoluteOffset(body * .03f, body * .04f).size(body * .15f),
-                    tint = Color(0xFF8B939B))
-                MousePadCursor(body)
+                MousePadCursor(body, geometry.gap)
                 Box(Modifier.absoluteOffset(body, 0.dp).size(body * .32f).clip(CircleShape)
                     .clickable { expanded = false }, contentAlignment = Alignment.Center) {
                     Icon(Icons.Rounded.Close, tr("mouse.collapse"),
@@ -261,8 +307,8 @@ internal fun RemoteMousePad(
 }
 
 @Composable
-private fun MousePadCursor(width: Dp) {
-    Canvas(Modifier.absoluteOffset(x = -width * .12f, y = -width * .18f).size(width * .28f)) {
+private fun MousePadCursor(width: Dp, gap: IntOffset) {
+    Canvas(Modifier.absoluteOffset { IntOffset(-gap.x, -gap.y) }.size(width * .28f)) {
         val path = Path().apply {
             moveTo(0f, 0f)
             lineTo(0f, size.height * .9f)
@@ -306,10 +352,7 @@ private fun MouseArea(
         awaitEachGesture {
             val down = awaitFirstDown()
             down.consume()
-            val pressed = start()
-            if (!pressed && labelKey != "mouse.move" && labelKey != "mouse.expand" &&
-                labelKey != "mouse.grip"
-            ) return@awaitEachGesture
+            if (!start()) return@awaitEachGesture
             var pending = Offset.Zero
             var moving = false
             try {

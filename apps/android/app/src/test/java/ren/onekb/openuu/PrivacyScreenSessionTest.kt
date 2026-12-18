@@ -27,13 +27,14 @@ class PrivacyScreenSessionTest {
         timeoutMs = timeout
     )
 
-    @Test fun acknowledgedSettingFollowsOnlyThatComputerAndSurvivesReconnect() = runBlocking {
+    @Test fun choiceFollowsOnlyThatComputerAndSurvivesReconnect() = runBlocking {
         val initial = session()
         initial.identify("home")
         initial.receive(ready)
         initial.request(true)
         initial.request(true)
-        assertTrue(saved.isEmpty())
+        assertTrue("home" in saved)
+        assertFalse(initial.state.value.host!!.screenOffActive)
         initial.receive(active)
         assertEquals(setOf("home"), saved)
 
@@ -49,7 +50,7 @@ class PrivacyScreenSessionTest {
         assertEquals(listOf(true, true), sent)
         next.receive(active)
         next.request(false)
-        assertTrue("home" in saved)
+        assertTrue(saved.isEmpty())
         next.receive(ready)
         assertTrue(saved.isEmpty())
         next.reset()
@@ -118,7 +119,7 @@ class PrivacyScreenSessionTest {
         assertTrue("home" in saved)
     }
 
-    @Test fun localExitAndFailureDoNotRetryOrOverwriteTheLastConfirmedChoice() = runBlocking {
+    @Test fun localExitAndFailureDoNotRetryOrOverwriteTheUserChoice() = runBlocking {
         saved.add("home")
         val controller = session()
         controller.identify("home")
@@ -133,11 +134,11 @@ class PrivacyScreenSessionTest {
         controller.receive(ready.copy(allowedByHost = false, statusHint = "privacy.local"))
         assertFalse(controller.state.value.pending)
         controller.receive(ready)
-        assertTrue("home" in saved)
+        assertTrue(saved.isEmpty())
         assertEquals(listOf(true, true, false), sent)
     }
 
-    @Test fun lostAndRejectedRequestsDoNotSaveOrCrossSessionBoundaries() = runBlocking {
+    @Test fun timeoutPreservesChoiceWithoutClaimingCoverageOrCrossingSessions() = runBlocking {
         val controller = session(timeout = 1)
         controller.identify("home")
         controller.receive(ready)
@@ -145,17 +146,38 @@ class PrivacyScreenSessionTest {
         withTimeout(1_000) { controller.state.first { it.unconfirmed } }
         assertFalse(controller.state.value.pending)
         controller.receive(active)
-        assertTrue(saved.isEmpty())
+        assertTrue("home" in saved)
         controller.request(false)
         controller.reset()
         controller.identify("office")
         delay(10)
-        assertEquals(PrivacyScreenState(), controller.state.value)
+        assertEquals(PrivacyScreenState(identified = true), controller.state.value)
         val rejected = session(canSend = false)
         rejected.identify("office")
         rejected.receive(ready)
         rejected.request(true)
         assertTrue(rejected.state.value.unconfirmed)
+        assertEquals(setOf("office"), saved)
+        assertFalse(rejected.state.value.host!!.screenOffActive)
+    }
+
+    @Test fun checkboxDoesNotToggleCurrentCoverAndSurvivesImmediateDisconnect() = runBlocking {
+        val c = session()
+        c.identify("home")
+        c.receive(ready)
+        c.remember(true)
+        assertTrue(sent.isEmpty())
+        c.reset()
+        c.identify("home")
+        c.receive(ready)
+        assertEquals(listOf(true), sent)
+        c.remember(false)
+        c.receive(active)
+        assertTrue(c.state.value.host!!.screenOffActive)
+        c.reset()
+        c.identify("home")
+        c.receive(ready)
+        assertEquals(listOf(true), sent)
         assertTrue(saved.isEmpty())
     }
 }

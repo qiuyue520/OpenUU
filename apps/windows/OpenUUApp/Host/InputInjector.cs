@@ -264,6 +264,21 @@ public sealed class InputInjector : IDisposable
         }
     }
 
+    // A normalized endpoint of 1.0 maps to the full logical extent. Clamp after
+    // DPI conversion so the last pixel cannot spill onto a neighboring monitor.
+    private static int PrimaryScreenPixel(float logical, double dpi, int extent) =>
+        (int)Math.Clamp(Math.Round(logical * dpi), 0d, Math.Max(0, extent - 1));
+
+    private static (int X, int Y) FullDesktopPoint(ControlEventMessage msg)
+    {
+        double dpi = Win32Interop.GetDpiScale(IntPtr.Zero);
+        if (dpi <= 0.1) dpi = 1.0;
+        return (
+            PrimaryScreenPixel(msg.X ?? 0f, dpi, Win32Interop.GetSystemMetrics(Win32Interop.SM_CXSCREEN)),
+            PrimaryScreenPixel(msg.Y ?? 0f, dpi, Win32Interop.GetSystemMetrics(Win32Interop.SM_CYSCREEN))
+        );
+    }
+
     private void ProcessFullDesktopEvent(ControlEventMessage msg)
     {
         bool isHighPriority = msg.Type != "mouse" || (msg.EventType ?? 0) != 0;
@@ -275,17 +290,13 @@ public sealed class InputInjector : IDisposable
             return;
         }
 
-        double dpi = Win32Interop.GetDpiScale(IntPtr.Zero);
-        if (dpi <= 0.1) dpi = 1.0;
-
         switch (msg.Type)
         {
             case "mouse":
             {
                 int type = msg.EventType ?? 0;
                 if (type == 4) return;
-                int px = (int)Math.Round((msg.X ?? 0f) * dpi);
-                int py = (int)Math.Round((msg.Y ?? 0f) * dpi);
+                var (px, py) = FullDesktopPoint(msg);
                 uint button = msg.Button ?? 0;
 
                 if (type == 0 || type == 3)
@@ -315,8 +326,7 @@ public sealed class InputInjector : IDisposable
             }
             case "scroll":
             {
-                int px = (int)Math.Round((msg.X ?? 0f) * dpi);
-                int py = (int)Math.Round((msg.Y ?? 0f) * dpi);
+                var (px, py) = FullDesktopPoint(msg);
                 SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
                 EmitScroll(
                     MultiWindowCaptureManager.FullDesktopWindowId,

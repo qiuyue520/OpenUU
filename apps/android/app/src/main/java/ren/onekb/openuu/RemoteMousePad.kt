@@ -201,9 +201,9 @@ internal fun RemoteMousePad(
         val density = LocalDensity.current
         val viewport = IntSize(constraints.maxWidth, constraints.maxHeight)
         val inset = minOf(18.dp, maxWidth / 4, maxHeight / 4)
-        val body = minOf(120.dp, (maxWidth - inset * 2) / 1.44f, (maxHeight - inset * 2) / 1.28f)
+        val body = minOf(94.dp, (maxWidth - inset * 2) / 1.44f, (maxHeight - inset * 2) / 1.28f)
         val geometry = MousePadGeometry(videoBounds, viewport, with(density) { body.toPx() })
-        val ball = minOf(48.dp, maxWidth - inset * 2, maxHeight - inset * 2)
+        val ball = minOf(40.dp, maxWidth - inset * 2, maxHeight - inset * 2)
         val width = if (expanded) body * 1.32f else ball
         val height = if (expanded) body * 1.1f else ball
         val travelX = with(density) { (maxWidth - width - inset * 2).toPx().coerceAtLeast(0f) }

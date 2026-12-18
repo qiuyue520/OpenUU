@@ -24,6 +24,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
@@ -116,6 +119,19 @@ fun OpenUUTheme(content: @Composable () -> Unit) {
         typography = OpenUUTypography,
         content = content
     )
+}
+
+// The launch orientation can be unspecified. Restoring that while the phone is
+// still sideways leaves the device list in landscape after a remote session.
+internal fun workspaceOrientation(
+    current: Int,
+    remoteOpen: Boolean,
+    restorePortrait: Boolean = false
+): Int = when {
+    remoteOpen -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    restorePortrait || current == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE ->
+        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    else -> current
 }
 
 class MainActivity : ComponentActivity() {
@@ -211,26 +227,21 @@ class MainActivity : ComponentActivity() {
                 val manualFullscreen by viewModel.manualFullscreen.collectAsState()
 
                 val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-                val isImmersiveFullscreen = (
-                    selectedTab == MainTab.REMOTE &&
-                        connectionPhase.isConnected &&
-                        selectedWindowId != 0
-                    ) && (isLandscape || manualFullscreen)
+                val remoteOpen = selectedTab == MainTab.REMOTE && connectionPhase.isConnected
+                val isImmersiveFullscreen = remoteOpen && selectedWindowId != 0 && (isLandscape || manualFullscreen)
 
                 val rootView = LocalView.current
 
-                // Restore rotation settings when leaving the connected workspace.
-                val remoteOpen = selectedTab == MainTab.REMOTE && connectionPhase.isConnected
+                var wasRemoteOpen by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(remoteOpen) {
+                    val current = requestedOrientation
+                    val target = workspaceOrientation(current, remoteOpen, restorePortrait = wasRemoteOpen)
+                    wasRemoteOpen = remoteOpen
+                    if (current != target) requestedOrientation = target
+                }
                 LaunchedEffect(remoteOpen, selectedWindowId) {
                     if (remoteOpen && selectedWindowId == OpenUUConstants.FULL_DESKTOP_WINDOW_ID) {
                         viewModel.setAutoDesktopImmersiveFullscreen(true)
-                    }
-                }
-                DisposableEffect(remoteOpen) {
-                    val previous = requestedOrientation
-                    if (remoteOpen) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    onDispose {
-                        if (remoteOpen) requestedOrientation = previous
                     }
                 }
 

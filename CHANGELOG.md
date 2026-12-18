@@ -4,6 +4,18 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。
 
+## [v0.17.3] - Unreleased / 尚未发布
+
+### English
+- Fixed Android video freezing after the first decoded picture. A successfully queued keyframe now restores continuous frame delivery; decoder backpressure requests a fresh keyframe and timestamps, bitrate telemetry and large-frame buffer growth are preserved.
+- Reduced the expanded virtual mouse and floating mouse button so they cover less of the remote desktop while keeping drag, click and double-click targets attached to the pointer.
+- Exiting a remote session explicitly restores portrait orientation, including after Android recreates the activity while the session was open.
+
+### 简体中文
+- 修复安卓远控画面在首帧后定格。关键帧成功入队后会继续解码后续连续帧；解码器繁忙时重新请求关键帧，并恢复帧时间戳、码率统计和大帧输入缓冲扩容。
+- 缩小展开后的虚拟鼠标和悬浮鼠标球，减少对桌面画面的遮挡，保留整体拖动、单击、双击与箭头定位。
+- 退出远控后明确恢复竖屏，即使连接期间安卓因横屏重建了页面也能正确恢复。
+
 ## [v0.17.1] - Unreleased / 尚未发布
 
 ### English

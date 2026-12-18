@@ -438,7 +438,11 @@ class VideoDecoderSurface(
     ): InputResult {
         val inIdx = activeCodec.dequeueInputBuffer(12_000L)
         if (inIdx < 0) return InputResult.BUSY
-        val inputBuf = activeCodec.getInputBuffer(inIdx) ?: return InputResult.BUSY
+        val inputBuf = activeCodec.getInputBuffer(inIdx)
+        if (inputBuf == null) {
+            activeCodec.queueInputBuffer(inIdx, 0, 0, timestampUs, 0)
+            return InputResult.BUSY
+        }
         inputBuf.clear()
         return if (inputBuf.capacity() < data.size) {
             Log.w(TAG, "Frame larger than MediaCodec input buffer (${data.size} > ${inputBuf.capacity()})")
@@ -449,6 +453,7 @@ class VideoDecoderSurface(
             val safePts = if (timestampUs > lastQueuedPtsUs) timestampUs else (lastQueuedPtsUs + 1_000L)
             val bufFlags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             activeCodec.queueInputBuffer(inIdx, 0, data.size, safePts, bufFlags)
+            lastQueuedPtsUs = safePts
             InputResult.QUEUED
         }
     }
@@ -579,16 +584,34 @@ class VideoDecoderSurface(
         }
         try {
             cancelTailDrain()
-            if (queueRawSliceLocked(activeCodec, data, timestampUs, isIdr) == InputResult.TOO_LARGE) {
-                // Large IDRs can exceed the decoder's default input buffers. Grow
-                // only after a real overflow, without allocating 16 MiB for every stream.
-                if (data.size > inputSizeHint && data.size <= MAX_FRAME_BYTES) {
-                    inputSizeHint = Integer.highestOneBit(data.size - 1) shl 1
-                    cancelFirstFrameFlush()
-                    stopAndReleaseCodec()
+            when (queueRawSliceLocked(activeCodec, data, timestampUs, isIdr)) {
+                InputResult.QUEUED -> {
+                    // The first queued IDR restores the reference chain. Every following
+                    // P-frame depends on this transition; leaving recovery waiting here
+                    // drops the entire live stream after its first picture.
+                    recovery.onQueued(isIdr)
+                    statsBytesInWindow += data.size
                 }
-                recoverLostReference()
-                return
+                InputResult.TOO_LARGE -> {
+                    // Large IDRs can exceed the decoder's default input buffers. Grow
+                    // only after a real overflow, without allocating 16 MiB for every stream.
+                    if (data.size > inputSizeHint && data.size <= MAX_FRAME_BYTES) {
+                        inputSizeHint = Integer.highestOneBit(data.size - 1) shl 1
+                        cancelFirstFrameFlush()
+                        stopAndReleaseCodec()
+                    }
+                    recoverLostReference()
+                    return
+                }
+                InputResult.BUSY -> {
+                    // A busy decoder needs a fresh keyframe before dependent frames can decode.
+                    recoverLostReference()
+                    // Push out buffered pictures before waiting for the new keyframe,
+                    // otherwise full output queues can keep every input buffer busy.
+                    drainOutputLocked(activeCodec, codecType, safeW, safeH, waitOnEmptyQueue = true)
+                    scheduleTailDrainIfNeeded()
+                    return
+                }
             }
             val queueEmpty = synchronized(pendingLock) { pendingPackets.isEmpty() }
             drainOutputLocked(activeCodec, codecType, safeW, safeH, waitOnEmptyQueue = queueEmpty)
